@@ -3,6 +3,7 @@
 #include "probes.hpp"
 #include "profile.hpp"
 #include "resolver.hpp"
+#include "response.hpp"
 #include "state.hpp"
 #include "win.hpp"
 
@@ -403,12 +404,14 @@ DWORD WINAPI fixer_thread(LPVOID) {
         // already a hidden, long-lived thread, so no extra thread is needed.
         probes::service_dr_arming();
         probes::service_raw_syscall_surveillance();
+        response::service();
         const bool active = tick();
         const uint64_t last = g_last_active_ms.load(std::memory_order_acquire);
         // Stay at the fast poll for a short grace window after a context
         // vanishes so a place change / VM swap is caught immediately.
         const bool grace = last != 0 && (GetTickCount64() - last) < 3000;
-        Sleep((active || grace) ? WATCH_ACTIVE_MS : WATCH_IDLE_MS);
+        const bool boosted = response::boost_active();
+        Sleep(boosted ? 10 : ((active || grace) ? WATCH_ACTIVE_MS : WATCH_IDLE_MS));
     }
 }
 

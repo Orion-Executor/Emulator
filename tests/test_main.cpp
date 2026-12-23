@@ -9,6 +9,7 @@
 #include "probes.hpp"
 #include "profile.hpp"
 #include "resolver.hpp"
+#include "response.hpp"
 #include "services.hpp"
 #include "state.hpp"
 #include "util.hpp"
@@ -1145,6 +1146,59 @@ void test_module_trust() {
     ++g_pass;
 }
 
+void test_response_integrity() {
+    response::reset();
+    response::Stats s0 = response::stats();
+    CHECK(s0.triggers == 0 && !response::boost_active());
+    response::observe(detlog::DetKind::DebugCheck, detlog::DetVerdict::Suspicious);
+    response::Stats s1 = response::stats();
+    CHECK(s1.triggers == 1 && s1.suspicious == 1 && s1.confirmed == 0);
+    CHECK(response::boost_active());
+    CHECK(response::service());
+    response::Stats s2 = response::stats();
+    CHECK(s2.integrity_checks == 1);
+    CHECK(s2.integrity_mismatches == 0 && s2.integrity_repairs == 0);
+    response::observe(detlog::DetKind::SelfSeen, detlog::DetVerdict::Confirmed);
+    response::Stats s3 = response::stats();
+    CHECK(s3.confirmed == 1 && s3.triggers == 2);
+    response::reset();
+
+    auto* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    CHECK(mem != nullptr);
+    uint8_t orig[16];
+    uint8_t patch[16];
+    for (int i = 0; i < 16; ++i) {
+        orig[i] = static_cast<uint8_t>(0x40 + i);
+        patch[i] = static_cast<uint8_t>(0x90);
+    }
+    std::memcpy(mem, orig, 16);
+    probes::PatchOp ops[2]{};
+    ops[0].addr = mem;
+    ops[0].orig = orig;
+    ops[0].patch = patch;
+    ops[0].len = 5;
+    size_t applied = 0;
+    CHECK(probes::patch_transaction_apply(ops, 1, &applied) && applied == 1);
+    CHECK(std::memcmp(mem, patch, 5) == 0);
+    CHECK(std::memcmp(mem + 5, orig + 5, 11) == 0);
+
+    // A failing second op rolls the first op back to its original bytes.
+    std::memcpy(mem, orig, 16);
+    probes::PatchOp rollback_ops[2]{};
+    rollback_ops[0] = ops[0];
+    rollback_ops[1].addr = nullptr;
+    rollback_ops[1].orig = orig;
+    rollback_ops[1].patch = patch;
+    rollback_ops[1].len = 5;
+    applied = 99;
+    CHECK(!probes::patch_transaction_apply(rollback_ops, 2, &applied));
+    CHECK(applied == 0);
+    CHECK(std::memcmp(mem, orig, 16) == 0);
+    CHECK(!probes::patch_transaction_apply(nullptr, 1, &applied));
+    VirtualFree(mem, 0, MEM_RELEASE);
+    ++g_pass;
+}
+
 } // namespace
 
 void test_p2_hardening();
@@ -1166,6 +1220,7 @@ int main() {
     test_zstd_payload();
     test_crypto();
     test_module_trust();
+    test_response_integrity();
     test_p2_hardening();
     std::printf("C++ tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

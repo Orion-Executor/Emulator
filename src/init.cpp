@@ -631,6 +631,9 @@ bool prep() {
     detlog::trace("prep: services ok; installing nt inline");
 
     detlog::trace(probes::install_nt_inline() ? "nt inline ok" : "nt inline skip");
+    const probes::IntegrityStats integrity = probes::verify_nt_integrity(false);
+    detlog::trace_fmt("nt integrity monitored=%u mismatches=%u thunk_bad=%u", integrity.monitored,
+                      integrity.mismatches, integrity.thunk_bad);
     const size_t raw_stubs = probes::install_raw_syscall_guard(base);
     if (raw_stubs != 0) detlog::trace_fmt("raw syscall stubs=%llu", static_cast<unsigned long long>(raw_stubs));
     probes::reset_raw_syscall_surveillance();

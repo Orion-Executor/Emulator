@@ -356,6 +356,21 @@ NtSsnEntry g_nt_ssn[NT_SSN_CAP]{};
 std::atomic<size_t> g_nt_ssn_count{0};
 std::mutex g_nt_ssn_mu;
 
+struct NtPatchRecord {
+    uint8_t* addr = nullptr;
+    uint8_t* thunk = nullptr;
+    void* wrap = nullptr;
+    uint8_t orig[16]{};
+    uint8_t patch[16]{};
+    uint8_t thunk_bytes[16]{};
+    size_t len = 0;
+    size_t thunk_len = 0;
+    bool active = false;
+};
+NtPatchRecord g_nt_records[32]{};
+std::atomic<size_t> g_nt_record_count{0};
+std::mutex g_nt_record_mu;
+
 constexpr uint32_t RAW_STUB_INVALID = 0xFFFFFFFFu;
 
 uint32_t raw_stub_ssn_impl(const uint8_t* p, size_t len) {
@@ -2799,6 +2814,92 @@ size_t nt_patch_plan(uint8_t out[16], const uint8_t orig[16], uintptr_t stub_add
     return 16;
 }
 
+bool patch_transaction_apply(const PatchOp* ops, size_t count, size_t* applied_out) {
+    if (applied_out) *applied_out = 0;
+    if (!ops || count == 0 || count > 64) return false;
+    DWORD old_prot[64]{};
+    size_t applied = 0;
+
+    auto rollback = [&]() {
+        for (size_t j = applied; j > 0; --j) {
+            const PatchOp& op = ops[j - 1];
+            DWORD tmp = 0;
+            if (VirtualProtect(op.addr, op.len, PAGE_EXECUTE_READWRITE, &tmp)) {
+                std::memcpy(op.addr, op.orig, op.len);
+                FlushInstructionCache(GetCurrentProcess(), op.addr, op.len);
+                DWORD restore = 0;
+                VirtualProtect(op.addr, op.len, old_prot[j - 1], &restore);
+            }
+        }
+        if (applied_out) *applied_out = 0;
+    };
+
+    for (size_t i = 0; i < count; ++i) {
+        const PatchOp& op = ops[i];
+        if (!op.addr || !op.orig || !op.patch || op.len == 0 || op.len > 16) {
+            rollback();
+            return false;
+        }
+        DWORD old = 0;
+        if (!VirtualProtect(op.addr, op.len, PAGE_EXECUTE_READWRITE, &old)) {
+            rollback();
+            return false;
+        }
+        old_prot[i] = old;
+        std::memcpy(op.addr, op.patch, op.len);
+        FlushInstructionCache(GetCurrentProcess(), op.addr, op.len);
+        DWORD dummy = 0;
+        VirtualProtect(op.addr, op.len, old, &dummy);
+        ++applied;
+        if (std::memcmp(op.addr, op.patch, op.len) != 0) {
+            rollback();
+            return false;
+        }
+    }
+    if (applied_out) *applied_out = applied;
+    return true;
+}
+
+IntegrityStats verify_nt_integrity(bool repair) {
+    IntegrityStats st{};
+    std::lock_guard<std::mutex> lock(g_nt_record_mu);
+    ++st.checks;
+    const size_t count = std::min<size_t>(g_nt_record_count.load(std::memory_order_acquire), 32);
+    st.monitored = static_cast<uint32_t>(count);
+    for (size_t i = 0; i < count; ++i) {
+        NtPatchRecord& rec = g_nt_records[i];
+        if (!rec.active || !rec.addr || rec.len == 0) continue;
+        if (std::memcmp(rec.addr, rec.patch, rec.len) != 0) {
+            ++st.mismatches;
+            if (repair) {
+                DWORD old = 0;
+                if (VirtualProtect(rec.addr, rec.len, PAGE_EXECUTE_READWRITE, &old)) {
+                    std::memcpy(rec.addr, rec.patch, rec.len);
+                    FlushInstructionCache(GetCurrentProcess(), rec.addr, rec.len);
+                    DWORD dummy = 0;
+                    VirtualProtect(rec.addr, rec.len, old, &dummy);
+                    if (std::memcmp(rec.addr, rec.patch, rec.len) == 0) ++st.repaired;
+                }
+            }
+        }
+        if (rec.thunk && rec.thunk_len != 0 && std::memcmp(rec.thunk, rec.thunk_bytes, rec.thunk_len) != 0) {
+            ++st.thunk_bad;
+            ++st.mismatches;
+            if (repair) {
+                DWORD old = 0;
+                if (VirtualProtect(rec.thunk, rec.thunk_len, PAGE_EXECUTE_READWRITE, &old)) {
+                    std::memcpy(rec.thunk, rec.thunk_bytes, rec.thunk_len);
+                    FlushInstructionCache(GetCurrentProcess(), rec.thunk, rec.thunk_len);
+                    DWORD dummy = 0;
+                    VirtualProtect(rec.thunk, rec.thunk_len, old, &dummy);
+                    if (std::memcmp(rec.thunk, rec.thunk_bytes, rec.thunk_len) == 0) ++st.repaired;
+                }
+            }
+        }
+    }
+    return st;
+}
+
 size_t scan_raw_syscall_surveillance() {
     std::lock_guard<std::mutex> lock(g_raw_surv_mu);
     g_raw_scans.fetch_add(1, std::memory_order_relaxed);
@@ -2991,33 +3092,64 @@ bool install_nt_inline() {
         }
     }
 
-    size_t patched = 0;
+    if (count == 0 || count > 32) return false;
+    PatchOp ops[32]{};
+    uint8_t orig_copies[32][16]{};
+    uint8_t patch_copies[32][16]{};
+    NtPatchRecord records[32]{};
     size_t compact = 0;
     size_t full = 0;
+    bool plan_ok = true;
     for (size_t i = 0; i < count; ++i) {
         uint8_t* addr = installed[i].addr;
-        uint8_t patch[16]{};
+        std::memcpy(orig_copies[i], addr, 16);
         const uintptr_t thunk = cave_ready ? (cave_base + i * CAVE_STRIDE) : 0;
-        const size_t patch_len = nt_patch_plan(patch, addr, reinterpret_cast<uintptr_t>(addr),
+        const size_t patch_len = nt_patch_plan(patch_copies[i], orig_copies[i], reinterpret_cast<uintptr_t>(addr),
                                                reinterpret_cast<uintptr_t>(installed[i].wrap), thunk);
-        if (patch_len == 0) continue;
-        DWORD old = 0;
-        if (!VirtualProtect(addr, 16, PAGE_EXECUTE_READWRITE, &old)) continue;
-        std::memcpy(addr, patch, 16);
-        FlushInstructionCache(GetCurrentProcess(), addr, 16);
-        DWORD dummy = 0;
-        VirtualProtect(addr, 16, old, &dummy);
-        ++patched;
+        if (patch_len == 0) {
+            plan_ok = false;
+            break;
+        }
+        ops[i].addr = addr;
+        ops[i].orig = orig_copies[i];
+        ops[i].patch = patch_copies[i];
+        ops[i].len = patch_len;
+        records[i].addr = addr;
+        records[i].thunk = reinterpret_cast<uint8_t*>(thunk);
+        records[i].wrap = installed[i].wrap;
+        std::memcpy(records[i].orig, orig_copies[i], 16);
+        std::memcpy(records[i].patch, patch_copies[i], 16);
+        records[i].len = patch_len;
+        records[i].active = true;
+        if (thunk != 0) {
+            records[i].thunk_bytes[0] = 0xFF;
+            records[i].thunk_bytes[1] = 0x25;
+            const uint64_t wrap = reinterpret_cast<uint64_t>(installed[i].wrap);
+            std::memcpy(records[i].thunk_bytes + 6, &wrap, sizeof(wrap));
+            records[i].thunk_len = 14;
+        }
         if (patch_len == 5) {
             ++compact;
         } else {
             ++full;
         }
     }
+    size_t applied = 0;
+    if (!plan_ok || !patch_transaction_apply(ops, count, &applied) || applied != count) {
+        if (detlog::enabled() || detlog::active()) {
+            detlog::trace_fmt("nt inline: rollback applied=%zu planned=%zu", applied, count);
+        }
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_nt_record_mu);
+        for (size_t i = 0; i < count; ++i) g_nt_records[i] = records[i];
+        g_nt_record_count.store(count, std::memory_order_release);
+    }
     if (detlog::enabled() || detlog::active()) {
         detlog::trace_fmt("nt inline: compact=%zu full=%zu cave=%d", compact, full, cave_ready ? 1 : 0);
     }
-    return patched != 0;
+    return true;
 }
 
 size_t install_raw_syscall_guard(uint8_t* base) {

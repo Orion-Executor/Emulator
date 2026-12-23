@@ -40,6 +40,26 @@ size_t scan_raw_syscall_surveillance();
 void service_raw_syscall_surveillance();
 void reset_raw_syscall_surveillance();
 RawSyscallStats raw_syscall_stats();
+struct IntegrityStats {
+    uint32_t checks = 0;
+    uint32_t monitored = 0;
+    uint32_t mismatches = 0;
+    uint32_t repaired = 0;
+    uint32_t thunk_bad = 0;
+};
+// Verifies every installed ntdll patch and its cave thunk; optionally repairs
+// drifted bytes in place.
+IntegrityStats verify_nt_integrity(bool repair);
+struct PatchOp {
+    uint8_t* addr = nullptr;
+    const uint8_t* orig = nullptr;
+    const uint8_t* patch = nullptr;
+    size_t len = 0;
+};
+// Applies a set of code patches, verifies all of them and rolls back every
+// applied patch when any step fails.
+bool patch_transaction_apply(const PatchOp* ops, size_t count, size_t* applied_out);
+
 bool dir_entry_layout_for(uint32_t cls, uint32_t& name_len_off, uint32_t& name_off);
 void filter_directory_raw(void* buffer, uint32_t& bytes, uint32_t cls);
 void filter_modules(void* info, uint32_t len, uintptr_t hidden);

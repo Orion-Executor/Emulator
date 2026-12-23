@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "hwid.hpp"
 #include "profile.hpp"
+#include "response.hpp"
 #include "services.hpp"
 #include "state.hpp"
 #include "violation.hpp"
@@ -426,6 +427,7 @@ struct DetLockGuard {
 void det(DetSource source, DetKind kind, DetVerdict verdict, uintptr_t caller, uint64_t a0, uint64_t a1, uint64_t a2,
          uint64_t a3) {
     record_stat(source, kind, verdict, caller);
+    if (verdict != DetVerdict::Observed) response::observe(kind, verdict);
     if (!g_active.load(std::memory_order_acquire)) return;
     const uint32_t tid = GetCurrentThreadId();
     if (g_det_owner_tid.load(std::memory_order_acquire) == tid) return;

@@ -26,6 +26,7 @@ HEADERS = \
 	include\probes.hpp \
 	include\profile.hpp \
 	include\resolver.hpp \
+	include\response.hpp \
 	include\services.hpp \
 	include\state.hpp \
 	include\util.hpp \
@@ -46,6 +47,7 @@ CORE_OBJS = \
 	$(OBJ_DIR)\probes.obj \
 	$(OBJ_DIR)\profile.obj \
 	$(OBJ_DIR)\resolver.obj \
+	$(OBJ_DIR)\response.obj \
 	$(OBJ_DIR)\services.obj \
 	$(OBJ_DIR)\state.obj \
 	$(OBJ_DIR)\util.obj \
