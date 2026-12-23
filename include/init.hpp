@@ -22,6 +22,15 @@ bool tls_callback_ok(uint8_t* base, uint32_t rva);
 uint32_t tls_callbacks_ran();
 uint32_t tls_callbacks_skipped();
 
+// PEB/LDR coherence audit: walks the three loader lists and re-hides any
+// hidden module that got re-linked; returns the number repaired this pass.
+struct PebAuditStats {
+    uint32_t checks = 0;
+    uint32_t relinked = 0;
+};
+uint32_t peb_recheck_hidden();
+PebAuditStats peb_audit_stats();
+
 // Test helpers
 void hide_module(HMODULE module);
 

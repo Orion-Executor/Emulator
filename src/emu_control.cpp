@@ -74,7 +74,7 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
     if (!out || out->size < sizeof(orion::emu_api::Telemetry)) return 0;
     orion::emu_api::Telemetry t{};
     t.size = sizeof(orion::emu_api::Telemetry);
-    t.schema = 4;
+    t.schema = 5;
     t.uptime_ms = detlog::boot_ms();
 
     detlog::Stats det{};
@@ -149,6 +149,10 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
     t.dr_verified = dr.verified;
     t.dr_repaired = dr.repaired;
     t.dr_cleared = dr.cleared;
+
+    const init::PebAuditStats peb = init::peb_audit_stats();
+    t.peb_audit_checks = peb.checks;
+    t.peb_audit_relinked = peb.relinked;
 
     *out = t;
     return 1;

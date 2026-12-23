@@ -1,5 +1,6 @@
 #include "violation.hpp"
 #include "config.hpp"
+#include "init.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
 #include "resolver.hpp"
@@ -404,6 +405,9 @@ DWORD WINAPI fixer_thread(LPVOID) {
         // already a hidden, long-lived thread, so no extra thread is needed.
         probes::service_dr_arming();
         probes::service_ldr_notify();
+        if (init::peb_recheck_hidden() != 0) {
+            detlog::trace_fmt("response: peb relinked hidden module re-hidden");
+        }
         probes::service_raw_syscall_surveillance();
         response::service();
         const bool active = tick();

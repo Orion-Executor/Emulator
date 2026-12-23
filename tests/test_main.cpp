@@ -1369,6 +1369,7 @@ void test_dr_arming_repair() {
         },
         &stop, 0, &worker_tid);
     CHECK(worker != nullptr && worker_tid != 0);
+    Sleep(20);
 
     uint64_t dr0 = 0, dr7 = 0;
     const probes::DrArmStats st0 = probes::dr_arming_stats();
@@ -1408,6 +1409,12 @@ void test_dr_arming_repair() {
     WaitForSingleObject(worker, 5000);
     CloseHandle(worker);
     VirtualFree(scratch, 0, MEM_RELEASE);
+
+    // PEB coherence audit runs cleanly and reports its own pass counter.
+    const init::PebAuditStats p0 = init::peb_audit_stats();
+    CHECK(init::peb_recheck_hidden() == 0);
+    const init::PebAuditStats p1 = init::peb_audit_stats();
+    CHECK(p1.checks == p0.checks + 1);
     ++g_pass;
 }
 
@@ -1506,7 +1513,7 @@ void test_telemetry_abi() {
     CHECK(info->telemetry(&t) == 0);
     t.size = sizeof(t);
     CHECK(info->telemetry(&t) == 1);
-    CHECK(t.size == sizeof(t) && t.schema == 4);
+    CHECK(t.size == sizeof(t) && t.schema == 5);
     CHECK(t.det_total >= 1 && t.det_suspicious >= 1);
     CHECK(t.det_last_kind == static_cast<uint32_t>(detlog::DetKind::DebugCheck));
     CHECK(t.det_last_verdict == static_cast<uint32_t>(detlog::DetVerdict::Suspicious));

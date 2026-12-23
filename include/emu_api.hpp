@@ -115,6 +115,9 @@ struct Telemetry
     uint32_t dr_verified;
     uint32_t dr_repaired;
     uint32_t dr_cleared;
+
+    uint32_t peb_audit_checks;
+    uint32_t peb_audit_relinked;
 };
 
 struct TelemetryEvent

@@ -30,6 +30,8 @@ std::atomic<int> g_prep_once{0};
 std::atomic<int> g_crash_seen{0};
 std::atomic<uint32_t> g_tls_ran{0};
 std::atomic<uint32_t> g_tls_skipped{0};
+std::atomic<uint32_t> g_peb_checks{0};
+std::atomic<uint32_t> g_peb_relinked{0};
 
 uint8_t* peb() {
     return reinterpret_cast<uint8_t*>(__readgsqword(0x60));
@@ -453,6 +455,44 @@ uint32_t tls_callbacks_ran() {
 
 uint32_t tls_callbacks_skipped() {
     return g_tls_skipped.load(std::memory_order_acquire);
+}
+
+uint32_t peb_recheck_hidden() {
+    uint8_t* p = peb();
+    if (!p) return 0;
+    uint8_t* ldr = *reinterpret_cast<uint8_t* const*>(p + 0x18);
+    if (!ldr) return 0;
+    g_peb_checks.fetch_add(1, std::memory_order_relaxed);
+    uint32_t repaired = 0;
+    // InLoadOrder +0x10, InMemoryOrder +0x20, InInitializationOrder +0x30.
+    for (size_t off = 0x10; off <= 0x30; off += 0x10) {
+        auto* head = reinterpret_cast<LIST_ENTRY*>(ldr + off);
+        LIST_ENTRY* cur = head->Flink;
+        size_t guard = 0;
+        while (cur && cur != head && ++guard < 4096) {
+            const auto* entry_bytes = reinterpret_cast<const uint8_t*>(cur);
+            const uintptr_t entry_base = *reinterpret_cast<const uintptr_t*>(entry_bytes + 0x30);
+            LIST_ENTRY* next = cur->Flink;
+            if (entry_base != 0 && state::is_hidden_base(entry_base)) {
+                hide_module(reinterpret_cast<HMODULE>(entry_base));
+                ++repaired;
+                // hide_module removed this entry from every list; continue at
+                // the saved successor in the current list.
+                cur = next;
+                if (state::is_hidden_base(entry_base)) continue;
+            }
+            cur = next;
+        }
+    }
+    if (repaired != 0) g_peb_relinked.fetch_add(repaired, std::memory_order_relaxed);
+    return repaired;
+}
+
+PebAuditStats peb_audit_stats() {
+    PebAuditStats s{};
+    s.checks = g_peb_checks.load(std::memory_order_acquire);
+    s.relinked = g_peb_relinked.load(std::memory_order_acquire);
+    return s;
 }
 
 void hide_module(HMODULE module) {
