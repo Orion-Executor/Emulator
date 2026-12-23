@@ -28,6 +28,8 @@ using ClientEntry = DWORD(WINAPI*)();
 
 std::atomic<int> g_prep_once{0};
 std::atomic<int> g_crash_seen{0};
+std::atomic<uint32_t> g_tls_ran{0};
+std::atomic<uint32_t> g_tls_skipped{0};
 
 uint8_t* peb() {
     return reinterpret_cast<uint8_t*>(__readgsqword(0x60));
@@ -427,6 +429,32 @@ bool ep_with_base(uint8_t* base) {
 
 } // namespace
 
+bool tls_callback_ok(uint8_t* base, uint32_t rva) {
+    if (!base || rva == 0) return false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew >= 0x1000) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const uint32_t image_size = nt->OptionalHeader.SizeOfImage;
+    if (image_size == 0 || rva >= image_size) return false;
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+        const uint32_t span = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (span == 0 || rva < sec->VirtualAddress) continue;
+        if (rva - sec->VirtualAddress < span) return true;
+    }
+    return false;
+}
+
+uint32_t tls_callbacks_ran() {
+    return g_tls_ran.load(std::memory_order_acquire);
+}
+
+uint32_t tls_callbacks_skipped() {
+    return g_tls_skipped.load(std::memory_order_acquire);
+}
+
 void hide_module(HMODULE module) {
     if (!module) return;
     uintptr_t base = reinterpret_cast<uintptr_t>(module);
@@ -607,13 +635,21 @@ bool prep() {
     uint8_t* base = state::base();
     if (config::tls_enable()) {
         const resolver::Layout L = resolver::layout();
+        uint32_t ran = 0, skipped = 0;
         for (uint32_t rva : L.tls_rvas) {
             if (rva == 0) continue;
+            if (!tls_callback_ok(base, rva)) {
+                ++skipped;
+                continue;
+            }
             auto cb = reinterpret_cast<TlsCallback>(base + rva);
             cb(base, DLL_THREAD_ATTACH, nullptr);
+            ++ran;
         }
+        g_tls_ran.store(ran, std::memory_order_release);
+        g_tls_skipped.store(skipped, std::memory_order_release);
+        detlog::trace_fmt("prep: tls callbacks ran=%u skipped=%u", ran, skipped);
     }
-    detlog::trace("prep: tls callbacks done");
 
     if (!image::png(base) || !image::lua(base) || !hooks::hook_in(base)) {
         detlog::trace("prep: image/hook_in failed");
@@ -645,6 +681,7 @@ bool prep() {
     if (config::stealth()) {
         hide_module(static_cast<HMODULE>(state::this_module()));
     }
+    if (probes::start_ldr_notify()) detlog::trace("ldr notify registered");
 
     suppress_crash_dialog();
     // In stealth the crash handler cannot write anything (detlog::fatal and

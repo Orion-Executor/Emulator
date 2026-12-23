@@ -4,6 +4,7 @@
 #include "hooks.hpp"
 #include "hwid.hpp"
 #include "image.hpp"
+#include "init.hpp"
 #include "profile.hpp"
 #include "resolver.hpp"
 #include "spoof.hpp"
@@ -4007,6 +4008,142 @@ bool query_committed_raw(const void* addr) {
         return st >= 0 && mbi.State == MEM_COMMIT;
     }
     return VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT;
+}
+
+namespace {
+
+constexpr ULONG LDR_NOTIFY_LOADED = 1;
+constexpr ULONG LDR_NOTIFY_UNLOADED = 2;
+
+struct LdrUnicodeString {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+};
+
+struct LdrNotifyData {
+    ULONG Flags;
+    const LdrUnicodeString* FullDllName;
+    const LdrUnicodeString* BaseDllName;
+    PVOID DllBase;
+    ULONG SizeOfImage;
+};
+
+using LdrNotifyCb = VOID(CALLBACK*)(ULONG, const LdrNotifyData*, PVOID);
+using LdrRegisterFn = NTSTATUS(NTAPI*)(ULONG, LdrNotifyCb, PVOID, PVOID*);
+using LdrUnregisterFn = NTSTATUS(NTAPI*)(PVOID);
+
+constexpr size_t LDR_RING_CAP = 32;
+constexpr size_t LDR_PATH_MAX = 256;
+struct LdrPending {
+    uintptr_t base;
+    uint32_t size;
+    uint32_t matched;
+    wchar_t path[LDR_PATH_MAX];
+};
+LdrPending g_ldr_ring[LDR_RING_CAP]{};
+std::atomic<uint32_t> g_ldr_head{0}; // consumer index
+std::atomic<uint32_t> g_ldr_tail{0}; // producer index
+std::atomic<uint32_t> g_ldr_loads{0};
+std::atomic<uint32_t> g_ldr_unloads{0};
+std::atomic<uint32_t> g_ldr_matched{0};
+std::atomic<uint32_t> g_ldr_hidden{0};
+std::atomic<uint32_t> g_ldr_dropped{0};
+std::atomic<void*> g_ldr_cookie{nullptr};
+std::atomic<int> g_ldr_once{0};
+
+void CALLBACK ldr_notify_cb(ULONG reason, const LdrNotifyData* data, PVOID) {
+    if (!data) return;
+    const bool loaded = reason == LDR_NOTIFY_LOADED;
+    if (loaded) {
+        g_ldr_loads.fetch_add(1, std::memory_order_relaxed);
+    } else if (reason == LDR_NOTIFY_UNLOADED) {
+        g_ldr_unloads.fetch_add(1, std::memory_order_relaxed);
+        return;
+    } else {
+        return;
+    }
+
+    wchar_t name[LDR_PATH_MAX]{};
+    size_t n = 0;
+    const auto* src = data->FullDllName ? data->FullDllName : data->BaseDllName;
+    if (src && src->Buffer && src->Length >= 2) {
+        n = src->Length / sizeof(wchar_t);
+        if (n >= LDR_PATH_MAX) n = LDR_PATH_MAX - 1;
+        std::memcpy(name, src->Buffer, n * sizeof(wchar_t));
+        name[n] = L'\0';
+    }
+    const bool matched = n != 0 && state::is_hidden_name_w(name);
+    if (matched) g_ldr_matched.fetch_add(1, std::memory_order_relaxed);
+
+    uint32_t tail = g_ldr_tail.load(std::memory_order_relaxed);
+    const uint32_t head = g_ldr_head.load(std::memory_order_acquire);
+    if (tail - head >= LDR_RING_CAP) {
+        g_ldr_dropped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    LdrPending& slot = g_ldr_ring[tail % LDR_RING_CAP];
+    slot.base = reinterpret_cast<uintptr_t>(data->DllBase);
+    slot.size = static_cast<uint32_t>(data->SizeOfImage);
+    slot.matched = matched ? 1u : 0u;
+    std::memcpy(slot.path, name, (n + 1) * sizeof(wchar_t));
+    g_ldr_tail.store(tail + 1, std::memory_order_release);
+}
+
+} // namespace
+
+bool start_ldr_notify() {
+    int expected = 0;
+    if (!g_ldr_once.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return g_ldr_cookie.load(std::memory_order_acquire) != nullptr;
+    }
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto reg = ntdll ? reinterpret_cast<LdrRegisterFn>(GetProcAddress(ntdll, "LdrRegisterDllNotification"))
+                     : nullptr;
+    if (!reg) {
+        g_ldr_once.store(0, std::memory_order_release);
+        return false;
+    }
+    PVOID cookie = nullptr;
+    const NTSTATUS st = reg(0, &ldr_notify_cb, nullptr, &cookie);
+    if (st < 0 || !cookie) {
+        g_ldr_once.store(0, std::memory_order_release);
+        return false;
+    }
+    g_ldr_cookie.store(cookie, std::memory_order_release);
+    return true;
+}
+
+void service_ldr_notify() {
+    uint32_t head = g_ldr_head.load(std::memory_order_acquire);
+    const uint32_t tail = g_ldr_tail.load(std::memory_order_acquire);
+    while (head != tail) {
+        LdrPending slot{};
+        const LdrPending& src = g_ldr_ring[head % LDR_RING_CAP];
+        std::memcpy(&slot, &src, sizeof(slot));
+        g_ldr_head.store(++head, std::memory_order_release);
+        if (!slot.matched || slot.base == 0) continue;
+        if (slot.path[0] != L'\0') state::add_hidden_name(slot.path);
+        if (!state::is_hidden_base(slot.base)) {
+            init::hide_module(reinterpret_cast<HMODULE>(slot.base));
+            g_ldr_hidden.fetch_add(1, std::memory_order_relaxed);
+            detlog::det(detlog::DetSource::Emulator, detlog::DetKind::SelfSeen, detlog::DetVerdict::Suspicious,
+                        slot.base, slot.size, 0, 0, 0);
+            if (config::stealth() && !state::is_hidden_base(slot.base)) {
+                state::register_image(slot.path);
+            }
+        }
+    }
+}
+
+LdrNotifyStats ldr_notify_stats() {
+    LdrNotifyStats s{};
+    s.loads = g_ldr_loads.load(std::memory_order_acquire);
+    s.unloads = g_ldr_unloads.load(std::memory_order_acquire);
+    s.matched_self = g_ldr_matched.load(std::memory_order_acquire);
+    s.hidden = g_ldr_hidden.load(std::memory_order_acquire);
+    s.dropped = g_ldr_dropped.load(std::memory_order_acquire);
+    return s;
 }
 
 } // namespace probes

@@ -12,6 +12,18 @@ void start_dr_arming();
 // Periodic reset of the stock DR watchpoint on newly created client threads;
 // driven by the existing violation watchdog so no extra helper thread exists.
 void service_dr_arming();
+// Registers an LdrDllNotification callback so DLLs loaded past the wrapper
+// hooks are still observed; self/hidden module loads are queued for hiding.
+bool start_ldr_notify();
+void service_ldr_notify();
+struct LdrNotifyStats {
+    uint32_t loads = 0;
+    uint32_t unloads = 0;
+    uint32_t matched_self = 0;
+    uint32_t hidden = 0;
+    uint32_t dropped = 0;
+};
+LdrNotifyStats ldr_notify_stats();
 // Queries the kernel for a region's state through the original NtQueryVirtualMemory
 // entry, bypassing hidden-region masking (for internal watchdog use only).
 bool query_committed_raw(const void* addr);

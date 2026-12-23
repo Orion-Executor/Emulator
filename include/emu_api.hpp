@@ -101,6 +101,14 @@ struct Telemetry
     uint32_t mod_trust_invalid;
     uint32_t mod_trust_pin_matched;
     uint32_t mod_trust_signer_matched;
+
+    uint32_t ldr_loads;
+    uint32_t ldr_unloads;
+    uint32_t ldr_matched_self;
+    uint32_t ldr_hidden;
+    uint32_t ldr_dropped;
+    uint32_t tls_callbacks_ran;
+    uint32_t tls_callbacks_skipped;
 };
 
 struct TelemetryEvent

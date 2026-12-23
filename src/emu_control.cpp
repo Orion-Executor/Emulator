@@ -1,6 +1,7 @@
 #include "emu_control.hpp"
 #include "config.hpp"
 #include "detlog.hpp"
+#include "init.hpp"
 #include "module_trust.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
@@ -73,7 +74,7 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
     if (!out || out->size < sizeof(orion::emu_api::Telemetry)) return 0;
     orion::emu_api::Telemetry t{};
     t.size = sizeof(orion::emu_api::Telemetry);
-    t.schema = 2;
+    t.schema = 3;
     t.uptime_ms = detlog::boot_ms();
 
     detlog::Stats det{};
@@ -132,6 +133,15 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
     t.mod_trust_invalid = trust.invalid;
     t.mod_trust_pin_matched = trust.pin_matched;
     t.mod_trust_signer_matched = trust.signer_matched;
+
+    const probes::LdrNotifyStats ldr = probes::ldr_notify_stats();
+    t.ldr_loads = ldr.loads;
+    t.ldr_unloads = ldr.unloads;
+    t.ldr_matched_self = ldr.matched_self;
+    t.ldr_hidden = ldr.hidden;
+    t.ldr_dropped = ldr.dropped;
+    t.tls_callbacks_ran = init::tls_callbacks_ran();
+    t.tls_callbacks_skipped = init::tls_callbacks_skipped();
 
     *out = t;
     return 1;

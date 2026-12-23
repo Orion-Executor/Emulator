@@ -403,6 +403,7 @@ DWORD WINAPI fixer_thread(LPVOID) {
         // Piggyback the stock DR watchpoint refresh on this watchdog: it is
         // already a hidden, long-lived thread, so no extra thread is needed.
         probes::service_dr_arming();
+        probes::service_ldr_notify();
         probes::service_raw_syscall_surveillance();
         response::service();
         const bool active = tick();

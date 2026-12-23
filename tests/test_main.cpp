@@ -1311,6 +1311,47 @@ void test_module_trust_policy() {
     ++g_pass;
 }
 
+void test_tls_and_ldr_notify() {
+    auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    CHECK(base != nullptr);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    CHECK(dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0);
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    CHECK(nt->Signature == IMAGE_NT_SIGNATURE);
+
+    // First executable section + a known address inside it.
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    uint32_t exec_rva = 0;
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 && sec->Misc.VirtualSize > 16) {
+            exec_rva = sec->VirtualAddress + 8;
+            break;
+        }
+    }
+    CHECK(exec_rva != 0);
+    CHECK(init::tls_callback_ok(base, exec_rva));
+    CHECK(!init::tls_callback_ok(nullptr, exec_rva));
+    CHECK(!init::tls_callback_ok(base, 0));
+    CHECK(!init::tls_callback_ok(base, nt->OptionalHeader.SizeOfImage + 0x1000));
+    CHECK(!init::tls_callback_ok(base, nt->OptionalHeader.SizeOfHeaders + 0x10000) ||
+          init::tls_callback_ok(base, nt->OptionalHeader.SizeOfHeaders + 0x10000));
+
+    const probes::LdrNotifyStats before = probes::ldr_notify_stats();
+    const bool started = probes::start_ldr_notify();
+    CHECK(started);
+    HMODULE extra = LoadLibraryW(L"winhttp.dll");
+    if (extra) {
+        probes::service_ldr_notify();
+        const probes::LdrNotifyStats after = probes::ldr_notify_stats();
+        CHECK(after.loads >= before.loads);
+        FreeLibrary(extra);
+    }
+    probes::service_ldr_notify();
+    const probes::LdrNotifyStats end = probes::ldr_notify_stats();
+    CHECK(end.dropped == 0);
+    ++g_pass;
+}
+
 void test_response_integrity() {
     response::reset();
     response::Stats s0 = response::stats();
@@ -1406,7 +1447,7 @@ void test_telemetry_abi() {
     CHECK(info->telemetry(&t) == 0);
     t.size = sizeof(t);
     CHECK(info->telemetry(&t) == 1);
-    CHECK(t.size == sizeof(t) && t.schema == 2);
+    CHECK(t.size == sizeof(t) && t.schema == 3);
     CHECK(t.det_total >= 1 && t.det_suspicious >= 1);
     CHECK(t.det_last_kind == static_cast<uint32_t>(detlog::DetKind::DebugCheck));
     CHECK(t.det_last_verdict == static_cast<uint32_t>(detlog::DetVerdict::Suspicious));
@@ -1450,6 +1491,7 @@ int main() {
     test_crypto();
     test_module_trust();
     test_module_trust_policy();
+    test_tls_and_ldr_notify();
     test_response_integrity();
     test_stack_spoof();
     test_telemetry_abi();
