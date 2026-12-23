@@ -147,6 +147,9 @@ void det_stats(Stats& out);
 // Copies up to `cap` recent detection events (oldest first) from a lock-free
 // ring that is kept even when the shared-memory diagnostics ring is inactive.
 uint32_t recent_events(DetEvent* out, uint32_t cap);
+// Same ring, filtered: source_mask bit N keeps source N (0 = any), kind is
+// the exact DetKind or 0xFFFF for any. Oldest match first.
+uint32_t recent_events_filter(DetEvent* out, uint32_t cap, uint32_t source_mask, uint16_t kind);
 void det_log_state(uintptr_t& handle, uint64_t& bytes, uint32_t& fail, uint32_t& err);
 
 const char* kind_name(DetKind kind);

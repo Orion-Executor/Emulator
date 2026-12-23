@@ -709,7 +709,7 @@ struct AtomicStats {
 };
 AtomicStats g_stats;
 
-constexpr size_t RECENT_CAP = 32;
+constexpr size_t RECENT_CAP = 64;
 DetEvent g_recent[RECENT_CAP]{};
 std::atomic<uint64_t> g_recent_seq{0};
 
@@ -1404,9 +1404,7 @@ void det_stats(Stats& out) {
     out.last_kind = static_cast<DetKind>(g_stats.last_kind.load(std::memory_order_acquire));
     out.last_verdict = static_cast<DetVerdict>(g_stats.last_verdict.load(std::memory_order_acquire));
 }
-uint32_t recent_events(DetEvent* out, uint32_t cap) {
-    if (!out || cap == 0) return 0;
-    DetEvent local[RECENT_CAP]{};
+uint32_t recent_snapshot(DetEvent* local, size_t cap, uint64_t& total) {
     uint64_t s1 = 0;
     uint64_t s2 = 0;
     for (int attempt = 0; attempt < 64; ++attempt) {
@@ -1415,19 +1413,46 @@ uint32_t recent_events(DetEvent* out, uint32_t cap) {
             YieldProcessor();
             continue;
         }
-        std::memcpy(local, g_recent, sizeof(local));
+        std::memcpy(local, g_recent, sizeof(g_recent));
         s2 = g_recent_seq.load(std::memory_order_acquire);
         if (s1 == s2) break;
         s1 = s2;
     }
-    if ((s1 & 1u) != 0 || s1 != s2) return 0;
-    const uint64_t total = s1 >> 1;
-    const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(std::min<uint64_t>(cap, total), RECENT_CAP));
+    if ((s1 & 1u) != 0 || s1 != s2) {
+        total = 0;
+        return 0;
+    }
+    total = s1 >> 1;
+    return static_cast<uint32_t>(std::min<uint64_t>(std::min<uint64_t>(cap, total), RECENT_CAP));
+}
+
+uint32_t recent_events(DetEvent* out, uint32_t cap) {
+    if (!out || cap == 0) return 0;
+    DetEvent local[RECENT_CAP]{};
+    uint64_t total = 0;
+    const uint32_t count = recent_snapshot(local, cap, total);
     const uint64_t start = total - count;
     for (uint32_t i = 0; i < count; ++i) {
         out[i] = local[(start + i) % RECENT_CAP];
     }
     return count;
+}
+
+uint32_t recent_events_filter(DetEvent* out, uint32_t cap, uint32_t source_mask, uint16_t kind) {
+    if (!out || cap == 0) return 0;
+    DetEvent local[RECENT_CAP]{};
+    uint64_t total = 0;
+    const uint32_t snap = recent_snapshot(local, RECENT_CAP, total);
+    if (snap == 0) return 0;
+    const uint64_t avail = std::min<uint64_t>(total, RECENT_CAP);
+    uint32_t written = 0;
+    for (uint64_t i = total - avail; i < total && written < cap; ++i) {
+        const DetEvent& ev = local[i % RECENT_CAP];
+        if (source_mask != 0 && (ev.source >= 32 || ((source_mask >> ev.source) & 1u) == 0)) continue;
+        if (kind != 0xFFFFu && ev.kind != kind) continue;
+        out[written++] = ev;
+    }
+    return written;
 }
 
 void det_log_state(uintptr_t& handle, uint64_t& bytes, uint32_t& fail, uint32_t& err) {

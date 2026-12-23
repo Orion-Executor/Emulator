@@ -166,6 +166,8 @@ struct Api
     int (*telemetry)(Telemetry* out);
     // Copies up to cap recent events (oldest first); returns count copied.
     uint32_t (*recent_events)(TelemetryEvent* out, uint32_t cap);
+    // Same ring with a source bitmask (0 = any) and exact kind (0xFFFFFFFF = any).
+    uint32_t (*recent_events_filter)(uint32_t source_mask, uint32_t kind, TelemetryEvent* out, uint32_t cap);
 };
 
 static_assert(sizeof(TelemetryEvent) == 64);

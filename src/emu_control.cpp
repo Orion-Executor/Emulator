@@ -160,10 +160,36 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
 
 uint32_t api_recent_events(orion::emu_api::TelemetryEvent* out, uint32_t cap) {
     if (!out || cap == 0) return 0;
-    constexpr uint32_t MAX_BATCH = 32;
+    constexpr uint32_t MAX_BATCH = 64;
     if (cap > MAX_BATCH) cap = MAX_BATCH;
     detlog::DetEvent evs[MAX_BATCH]{};
     const uint32_t n = detlog::recent_events(evs, cap);
+    for (uint32_t i = 0; i < n; ++i) {
+        orion::emu_api::TelemetryEvent& dst = out[i];
+        std::memset(&dst, 0, sizeof(dst));
+        dst.tick = evs[i].tick;
+        dst.caller = evs[i].caller;
+        dst.a0 = evs[i].a0;
+        dst.a1 = evs[i].a1;
+        dst.a2 = evs[i].a2;
+        dst.a3 = evs[i].a3;
+        dst.tid = evs[i].tid;
+        dst.kind = evs[i].kind;
+        dst.source = evs[i].source;
+        dst.verdict = evs[i].verdict;
+        dst.seq = evs[i].seq;
+    }
+    return n;
+}
+
+uint32_t api_recent_events_filter(uint32_t source_mask, uint32_t kind, orion::emu_api::TelemetryEvent* out,
+                                  uint32_t cap) {
+    if (!out || cap == 0) return 0;
+    constexpr uint32_t MAX_BATCH = 64;
+    if (cap > MAX_BATCH) cap = MAX_BATCH;
+    const uint16_t k = kind > 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(kind);
+    detlog::DetEvent evs[MAX_BATCH]{};
+    const uint32_t n = detlog::recent_events_filter(evs, cap, source_mask, k);
     for (uint32_t i = 0; i < n; ++i) {
         orion::emu_api::TelemetryEvent& dst = out[i];
         std::memset(&dst, 0, sizeof(dst));
@@ -197,6 +223,7 @@ orion::emu_api::Api build_api() {
     table.module_status = api_module_status;
     table.telemetry = api_telemetry;
     table.recent_events = api_recent_events;
+    table.recent_events_filter = api_recent_events_filter;
     return table;
 }
 

@@ -1504,6 +1504,7 @@ void test_telemetry_abi() {
     CHECK(info != nullptr);
     CHECK(info->version == orion::emu_api::VERSION && info->version >= 2);
     CHECK(info->telemetry != nullptr && info->recent_events != nullptr);
+    CHECK(info->recent_events_filter != nullptr);
 
     detlog::det(detlog::DetSource::Emulator, detlog::DetKind::DebugCheck, detlog::DetVerdict::Suspicious,
                 0x1234, 11, 22, 33, 44);
@@ -1531,6 +1532,22 @@ void test_telemetry_abi() {
         }
     }
     CHECK(found);
+
+    orion::emu_api::TelemetryEvent filtered[64]{};
+    const uint32_t emu_bit = 1u << static_cast<uint32_t>(detlog::DetSource::Emulator);
+    const uint32_t f = info->recent_events_filter(emu_bit, static_cast<uint32_t>(detlog::DetKind::DebugCheck),
+                                                  filtered, 64);
+    CHECK(f >= 1 && f <= 64);
+    bool match = false;
+    for (uint32_t i = 0; i < f; ++i) {
+        CHECK(filtered[i].source == static_cast<uint8_t>(detlog::DetSource::Emulator));
+        CHECK(filtered[i].kind == static_cast<uint16_t>(detlog::DetKind::DebugCheck));
+        if (filtered[i].a0 == 11) match = true;
+    }
+    CHECK(match);
+    CHECK(info->recent_events_filter(emu_bit, 0xFFFEu, filtered, 64) == 0);
+    CHECK(info->recent_events_filter(0, 0xFFFFu, filtered, 64) >= 1);
+    CHECK(info->recent_events_filter(emu_bit, 0xFFFFu, nullptr, 64) == 0);
     ++g_pass;
 }
 
