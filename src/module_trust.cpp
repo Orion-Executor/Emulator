@@ -26,6 +26,18 @@ constexpr uint32_t WATCH_INTERVAL_MS = 5000;
 std::atomic<uint32_t> g_claimed{0};
 std::atomic<HANDLE> g_stop{nullptr};
 
+struct AtomicTrustStats {
+    std::atomic<uint32_t> checks{0};
+    std::atomic<uint32_t> allowed{0};
+    std::atomic<uint32_t> rejected{0};
+    std::atomic<uint32_t> signed_valid{0};
+    std::atomic<uint32_t> unsigned_files{0};
+    std::atomic<uint32_t> invalid{0};
+    std::atomic<uint32_t> pin_matched{0};
+    std::atomic<uint32_t> signer_matched{0};
+};
+AtomicTrustStats g_trust;
+
 struct CodeSpan {
     uintptr_t base = 0;
     size_t size = 0;
@@ -255,11 +267,40 @@ SignatureStatus verify_signature(const wchar_t* path, uint8_t signer[32]) {
     wd.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), const_cast<GUID*>(&kVerifyV2), &wd);
     if (status == 0) {
+        g_trust.signed_valid.fetch_add(1, std::memory_order_relaxed);
         if (signer) query_signer_thumbprint(path, signer);
         return SignatureStatus::Valid;
     }
-    if (status == static_cast<LONG>(TRUST_E_NOSIGNATURE)) return SignatureStatus::Unsigned;
+    if (status == static_cast<LONG>(TRUST_E_NOSIGNATURE)) {
+        g_trust.unsigned_files.fetch_add(1, std::memory_order_relaxed);
+        return SignatureStatus::Unsigned;
+    }
+    g_trust.invalid.fetch_add(1, std::memory_order_relaxed);
     return SignatureStatus::Invalid;
+}
+
+Stats stats() {
+    Stats s{};
+    s.checks = g_trust.checks.load(std::memory_order_acquire);
+    s.allowed = g_trust.allowed.load(std::memory_order_acquire);
+    s.rejected = g_trust.rejected.load(std::memory_order_acquire);
+    s.signed_valid = g_trust.signed_valid.load(std::memory_order_acquire);
+    s.unsigned_files = g_trust.unsigned_files.load(std::memory_order_acquire);
+    s.invalid = g_trust.invalid.load(std::memory_order_acquire);
+    s.pin_matched = g_trust.pin_matched.load(std::memory_order_acquire);
+    s.signer_matched = g_trust.signer_matched.load(std::memory_order_acquire);
+    return s;
+}
+
+void reset_stats() {
+    g_trust.checks.store(0, std::memory_order_release);
+    g_trust.allowed.store(0, std::memory_order_release);
+    g_trust.rejected.store(0, std::memory_order_release);
+    g_trust.signed_valid.store(0, std::memory_order_release);
+    g_trust.unsigned_files.store(0, std::memory_order_release);
+    g_trust.invalid.store(0, std::memory_order_release);
+    g_trust.pin_matched.store(0, std::memory_order_release);
+    g_trust.signer_matched.store(0, std::memory_order_release);
 }
 
 bool try_claim(uint32_t count) {
@@ -284,8 +325,9 @@ void reset() {
     if (stop) ResetEvent(stop);
 }
 
-bool allowed(const wchar_t* path) {
-    if (!path) return false;
+namespace {
+
+bool allowed_impl(const wchar_t* path) {
     const wchar_t* text = config::module_pins();
     const size_t len = text ? wcslen(text) : 0;
     const wchar_t* signer_text = config::module_signers();
@@ -319,6 +361,7 @@ bool allowed(const wchar_t* path) {
         }
         for (size_t i = 0; i < count; ++i) {
             if (std::memcmp(digest, pins[i], 32) == 0) {
+                g_trust.pin_matched.fetch_add(1, std::memory_order_relaxed);
                 detlog::trace(sig == SignatureStatus::Valid ? "module pin matched, signature valid"
                                                             : "module pin matched");
                 return true;
@@ -345,6 +388,7 @@ bool allowed(const wchar_t* path) {
         }
         for (size_t i = 0; i < count; ++i) {
             if (std::memcmp(signer, signers[i], 32) == 0) {
+                g_trust.signer_matched.fetch_add(1, std::memory_order_relaxed);
                 detlog::trace("module signer matched");
                 return true;
             }
@@ -364,6 +408,20 @@ bool allowed(const wchar_t* path) {
     detlog::trace(sig == SignatureStatus::Valid ? "module unpinned but signature valid; load allowed"
                                                 : "module unpinned: load allowed");
     return true;
+}
+
+} // namespace
+
+bool allowed(const wchar_t* path) {
+    if (!path) return false;
+    g_trust.checks.fetch_add(1, std::memory_order_relaxed);
+    const bool ok = allowed_impl(path);
+    if (ok) {
+        g_trust.allowed.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_trust.rejected.fetch_add(1, std::memory_order_relaxed);
+    }
+    return ok;
 }
 
 void watch(void* module, const wchar_t* path) {

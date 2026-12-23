@@ -585,6 +585,27 @@ const wchar_t* module_signers() {
 bool module_require_signed() {
     return g_module_require_signed.load(std::memory_order_acquire);
 }
+void set_module_policy(const wchar_t* pins, const wchar_t* signers, bool require_signed) {
+    if (pins) {
+        const wchar_t* src = pins;
+        size_t n = wcslen(src);
+        if (n >= 1024) n = 1023;
+        std::memcpy(g_module_pins, src, n * sizeof(wchar_t));
+        g_module_pins[n] = L'\0';
+    } else {
+        g_module_pins[0] = L'\0';
+    }
+    if (signers) {
+        const wchar_t* src = signers;
+        size_t n = wcslen(src);
+        if (n >= 1024) n = 1023;
+        std::memcpy(g_module_signers, src, n * sizeof(wchar_t));
+        g_module_signers[n] = L'\0';
+    } else {
+        g_module_signers[0] = L'\0';
+    }
+    g_module_require_signed.store(require_signed, std::memory_order_release);
+}
 const wchar_t* self_dll_name() {
     return g_self_dll_name;
 }

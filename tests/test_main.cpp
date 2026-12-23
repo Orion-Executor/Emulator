@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <string>
 #include <vector>
 
 namespace {
@@ -1228,6 +1229,88 @@ void test_module_trust() {
     ++g_pass;
 }
 
+std::wstring hex_wide(const uint8_t* bytes) {
+    static const wchar_t* digits = L"0123456789abcdef";
+    std::wstring out;
+    for (int i = 0; i < 32; ++i) {
+        out.push_back(digits[bytes[i] >> 4]);
+        out.push_back(digits[bytes[i] & 15]);
+    }
+    return out;
+}
+
+void test_module_trust_policy() {
+    wchar_t sys[MAX_PATH]{};
+    const UINT sys_n = GetSystemDirectoryW(sys, MAX_PATH);
+    CHECK(sys_n > 0 && sys_n < MAX_PATH);
+    wchar_t ntdll_path[MAX_PATH]{};
+    _snwprintf_s(ntdll_path, MAX_PATH, _TRUNCATE, L"%s\\ntdll.dll", sys);
+
+    wchar_t self_path[MAX_PATH]{};
+    const DWORD self_n = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+    CHECK(self_n > 0 && self_n < MAX_PATH);
+
+    uint8_t digest[32]{};
+    uint64_t size = 0;
+    CHECK(crypto::sha256_file(ntdll_path, digest, &size) && size > 0);
+    const std::wstring good_pin = hex_wide(digest);
+
+    uint8_t signer[32]{};
+    CHECK(module_trust::verify_signature(ntdll_path, signer) == module_trust::SignatureStatus::Valid);
+    const std::wstring good_signer = hex_wide(signer);
+    std::wstring wrong = good_signer;
+    wrong[0] = wrong[0] == L'0' ? L'1' : L'0';
+
+    // No policy: both signed and unsigned files are allowed.
+    config::set_module_policy(L"", L"", false);
+    module_trust::reset_stats();
+    CHECK(module_trust::allowed(ntdll_path));
+    CHECK(module_trust::allowed(self_path));
+    module_trust::Stats st = module_trust::stats();
+    CHECK(st.checks == 2 && st.allowed == 2 && st.rejected == 0);
+    CHECK(st.signed_valid == 1 && st.unsigned_files == 1 && st.invalid == 0);
+
+    // require_signed: unsigned is rejected, signed is allowed.
+    config::set_module_policy(L"", L"", true);
+    module_trust::reset_stats();
+    CHECK(!module_trust::allowed(self_path));
+    CHECK(module_trust::allowed(ntdll_path));
+    st = module_trust::stats();
+    CHECK(st.checks == 2 && st.allowed == 1 && st.rejected == 1);
+
+    // Signer pin: matching valid signer is accepted; wrong signer and
+    // unsigned files are rejected.
+    config::set_module_policy(L"", good_signer.c_str(), false);
+    module_trust::reset_stats();
+    CHECK(module_trust::allowed(ntdll_path));
+    CHECK(!module_trust::allowed(self_path));
+    st = module_trust::stats();
+    CHECK(st.signer_matched == 1 && st.allowed == 1 && st.rejected == 1);
+
+    config::set_module_policy(L"", wrong.c_str(), false);
+    module_trust::reset_stats();
+    CHECK(!module_trust::allowed(ntdll_path));
+    st = module_trust::stats();
+    CHECK(st.signer_matched == 0 && st.rejected == 1);
+
+    // File hash pin: matching digest accepted, wrong digest rejected.
+    config::set_module_policy(good_pin.c_str(), L"", false);
+    module_trust::reset_stats();
+    CHECK(module_trust::allowed(ntdll_path));
+    st = module_trust::stats();
+    CHECK(st.pin_matched == 1 && st.allowed == 1);
+
+    config::set_module_policy(wrong.c_str(), L"", false);
+    module_trust::reset_stats();
+    CHECK(!module_trust::allowed(ntdll_path));
+    st = module_trust::stats();
+    CHECK(st.pin_matched == 0 && st.rejected == 1);
+
+    // Restore default policy for any later test.
+    config::set_module_policy(L"", L"", false);
+    ++g_pass;
+}
+
 void test_response_integrity() {
     response::reset();
     response::Stats s0 = response::stats();
@@ -1323,7 +1406,7 @@ void test_telemetry_abi() {
     CHECK(info->telemetry(&t) == 0);
     t.size = sizeof(t);
     CHECK(info->telemetry(&t) == 1);
-    CHECK(t.size == sizeof(t) && t.schema == 1);
+    CHECK(t.size == sizeof(t) && t.schema == 2);
     CHECK(t.det_total >= 1 && t.det_suspicious >= 1);
     CHECK(t.det_last_kind == static_cast<uint32_t>(detlog::DetKind::DebugCheck));
     CHECK(t.det_last_verdict == static_cast<uint32_t>(detlog::DetVerdict::Suspicious));
@@ -1366,6 +1449,7 @@ int main() {
     test_zstd_payload();
     test_crypto();
     test_module_trust();
+    test_module_trust_policy();
     test_response_integrity();
     test_stack_spoof();
     test_telemetry_abi();

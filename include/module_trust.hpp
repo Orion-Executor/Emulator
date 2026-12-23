@@ -22,6 +22,21 @@ enum class SignatureStatus : uint32_t {
 };
 SignatureStatus verify_signature(const wchar_t* path, uint8_t signer[32]);
 
+struct Stats {
+    uint32_t checks = 0;
+    uint32_t allowed = 0;
+    uint32_t rejected = 0;
+    uint32_t signed_valid = 0;
+    uint32_t unsigned_files = 0;
+    uint32_t invalid = 0;
+    uint32_t pin_matched = 0;
+    uint32_t signer_matched = 0;
+};
+
+// Monotonic trust decision counters, safe to read from any thread.
+Stats stats();
+void reset_stats();
+
 // Hashes the file and compares it with the configured pin list. With no pins
 // configured the load is allowed and reported as unpinned, unless
 // module_require_signed or signer pins demand a valid signature.

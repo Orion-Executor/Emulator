@@ -62,6 +62,9 @@ const wchar_t* module_dll();
 const wchar_t* module_pins();
 const wchar_t* module_signers();
 bool module_require_signed();
+// Test surface: overrides the live module trust policy without touching
+// config files or the registry. Empty strings clear the corresponding list.
+void set_module_policy(const wchar_t* pins, const wchar_t* signers, bool require_signed);
 const wchar_t* self_dll_name();
 bool has_hwid_seed();
 uint32_t hwid_seed();

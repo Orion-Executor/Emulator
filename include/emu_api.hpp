@@ -92,6 +92,15 @@ struct Telemetry
 
     // Bit 0: response boost active. Bit 1: ntdll patches intact.
     uint32_t health_flags;
+
+    uint32_t mod_trust_checks;
+    uint32_t mod_trust_allowed;
+    uint32_t mod_trust_rejected;
+    uint32_t mod_trust_signed_valid;
+    uint32_t mod_trust_unsigned;
+    uint32_t mod_trust_invalid;
+    uint32_t mod_trust_pin_matched;
+    uint32_t mod_trust_signer_matched;
 };
 
 struct TelemetryEvent

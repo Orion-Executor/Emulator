@@ -1,6 +1,7 @@
 #include "emu_control.hpp"
 #include "config.hpp"
 #include "detlog.hpp"
+#include "module_trust.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
 #include "response.hpp"
@@ -72,7 +73,7 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
     if (!out || out->size < sizeof(orion::emu_api::Telemetry)) return 0;
     orion::emu_api::Telemetry t{};
     t.size = sizeof(orion::emu_api::Telemetry);
-    t.schema = 1;
+    t.schema = 2;
     t.uptime_ms = detlog::boot_ms();
 
     detlog::Stats det{};
@@ -121,6 +122,17 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
     t.nt_thunk_bad = nt.thunk_bad;
 
     t.health_flags = (response::boost_active() ? 1u : 0u) | (nt.mismatches == 0 ? 2u : 0u);
+
+    const module_trust::Stats trust = module_trust::stats();
+    t.mod_trust_checks = trust.checks;
+    t.mod_trust_allowed = trust.allowed;
+    t.mod_trust_rejected = trust.rejected;
+    t.mod_trust_signed_valid = trust.signed_valid;
+    t.mod_trust_unsigned = trust.unsigned_files;
+    t.mod_trust_invalid = trust.invalid;
+    t.mod_trust_pin_matched = trust.pin_matched;
+    t.mod_trust_signer_matched = trust.signer_matched;
+
     *out = t;
     return 1;
 }
