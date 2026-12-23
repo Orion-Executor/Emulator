@@ -631,6 +631,7 @@ bool prep() {
     detlog::trace("prep: services ok; installing nt inline");
 
     detlog::trace(probes::install_nt_inline() ? "nt inline ok" : "nt inline skip");
+    detlog::trace(probes::patch_transaction_selftest() ? "patch tx selftest ok" : "patch tx selftest fail");
     const probes::IntegrityStats integrity = probes::verify_nt_integrity(false);
     detlog::trace_fmt("nt integrity monitored=%u mismatches=%u thunk_bad=%u", integrity.monitored,
                       integrity.mismatches, integrity.thunk_bad);

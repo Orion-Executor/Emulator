@@ -28,6 +28,7 @@ HEADERS = \
 	include\resolver.hpp \
 	include\response.hpp \
 	include\services.hpp \
+	include\spoof.hpp \
 	include\state.hpp \
 	include\util.hpp \
 	include\violation.hpp \
@@ -49,6 +50,7 @@ CORE_OBJS = \
 	$(OBJ_DIR)\resolver.obj \
 	$(OBJ_DIR)\response.obj \
 	$(OBJ_DIR)\services.obj \
+	$(OBJ_DIR)\spoof.obj \
 	$(OBJ_DIR)\state.obj \
 	$(OBJ_DIR)\util.obj \
 	$(OBJ_DIR)\violation.obj \

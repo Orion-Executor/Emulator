@@ -6,6 +6,7 @@
 #include "image.hpp"
 #include "profile.hpp"
 #include "resolver.hpp"
+#include "spoof.hpp"
 #include "state.hpp"
 #include "util.hpp"
 
@@ -2788,7 +2789,11 @@ BOOL WINAPI sym_from_addr(HANDLE process, DWORD64 addr, PDWORD64 disp, PVOID sym
         return FALSE;
     }
     auto fn = reinterpret_cast<SymFromAddrFn>(g_sym_addr.load(std::memory_order_acquire));
-    return fn ? fn(process, addr, disp, symbol) : FALSE;
+    if (!fn) return FALSE;
+    return reinterpret_cast<BOOL>(spoof::call4(reinterpret_cast<void*>(fn),
+                                               reinterpret_cast<uint64_t>(process), addr,
+                                               reinterpret_cast<uint64_t>(disp),
+                                               reinterpret_cast<uint64_t>(symbol)));
 }
 
 PVOID WINAPI sym_func_tbl(HANDLE process, DWORD64 addr) {
@@ -2801,7 +2806,9 @@ PVOID WINAPI sym_func_tbl(HANDLE process, DWORD64 addr) {
 
 DWORD WINAPI tick32() {
     auto fn = reinterpret_cast<Tick32Fn>(g_tick32.load(std::memory_order_acquire));
-    DWORD r = fn ? fn() : 0;
+    DWORD r = fn ? static_cast<DWORD>(reinterpret_cast<uintptr_t>(
+                      spoof::call4(reinterpret_cast<void*>(fn))))
+                 : 0;
     if (detlog::active()) {
         detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
                     EMU_RETURN_ADDRESS(), r, 0, 0, 0);
@@ -2973,6 +2980,39 @@ bool patch_transaction_apply(const PatchOp* ops, size_t count, size_t* applied_o
     }
     if (applied_out) *applied_out = applied;
     return true;
+}
+
+bool patch_transaction_selftest() {
+    auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!page) return false;
+    uint8_t orig[16];
+    uint8_t patch[16];
+    for (int i = 0; i < 16; ++i) {
+        orig[i] = static_cast<uint8_t>(0x50 + i);
+        patch[i] = 0x90;
+    }
+    std::memcpy(page, orig, 16);
+    PatchOp ops[2]{};
+    ops[0].addr = page;
+    ops[0].orig = orig;
+    ops[0].patch = patch;
+    ops[0].len = 5;
+    size_t applied = 0;
+    bool ok = patch_transaction_apply(ops, 1, &applied) && applied == 1 &&
+              std::memcmp(page, patch, 5) == 0 && std::memcmp(page + 5, orig + 5, 11) == 0;
+    if (ok) {
+        std::memcpy(page, orig, 16);
+        PatchOp failing[2]{};
+        failing[0] = ops[0];
+        failing[1].addr = nullptr;
+        failing[1].orig = orig;
+        failing[1].patch = patch;
+        failing[1].len = 5;
+        applied = 99;
+        ok = !patch_transaction_apply(failing, 2, &applied) && applied == 0 && std::memcmp(page, orig, 16) == 0;
+    }
+    VirtualFree(page, 0, MEM_RELEASE);
+    return ok;
 }
 
 IntegrityStats verify_nt_integrity(bool repair) {

@@ -11,6 +11,7 @@
 #include "resolver.hpp"
 #include "response.hpp"
 #include "services.hpp"
+#include "spoof.hpp"
 #include "state.hpp"
 #include "util.hpp"
 #include "violation.hpp"
@@ -1199,6 +1200,34 @@ void test_response_integrity() {
     ++g_pass;
 }
 
+volatile uintptr_t g_spoof_seen_ra = 0;
+uint64_t spoof_test_target(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    g_spoof_seen_ra = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    return a + b * 2 + c * 3 + d * 4;
+}
+
+extern "C" uint64_t emu_spoof_probe(uint64_t a, uint64_t b);
+
+void test_stack_spoof() {
+    CHECK(spoof::ready());
+    void* pr = spoof::call4(reinterpret_cast<void*>(&emu_spoof_probe), 40, 2, 0, 0);
+    CHECK(reinterpret_cast<uintptr_t>(pr) == 42);
+    g_spoof_seen_ra = 0;
+    void* r = spoof::call4(reinterpret_cast<void*>(&spoof_test_target), 1, 2, 3, 4);
+    CHECK(reinterpret_cast<uintptr_t>(r) == 1 + 4 + 9 + 16);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    CHECK(nt != nullptr);
+    const auto* base = reinterpret_cast<const uint8_t*>(nt);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* ntheaders = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t hi = lo + ntheaders->OptionalHeader.SizeOfImage;
+    CHECK(g_spoof_seen_ra >= lo && g_spoof_seen_ra < hi);
+    void* nullr = spoof::call4(nullptr, 1, 2, 3, 4);
+    CHECK(nullr == nullptr);
+    ++g_pass;
+}
+
 } // namespace
 
 void test_p2_hardening();
@@ -1221,6 +1250,7 @@ int main() {
     test_crypto();
     test_module_trust();
     test_response_integrity();
+    test_stack_spoof();
     test_p2_hardening();
     std::printf("C++ tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
