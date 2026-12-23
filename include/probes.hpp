@@ -28,12 +28,19 @@ size_t install_raw_syscall_guard(uint8_t* base);
 size_t nt_patch_plan(uint8_t out[16], const uint8_t orig[16], uintptr_t stub_addr, uintptr_t wrap_addr,
                      uintptr_t thunk_addr);
 bool find_nt_text_cave(uint8_t* module_base, size_t need, uintptr_t& cave, size_t& avail);
+struct RawStubInfo {
+    uint32_t ssn = 0xFFFFFFFFu;
+    uint8_t len = 0;
+    uint8_t style = 0; // 0 canonical, 1 canonical indirect, 2 relative jmp, 3 reordered, 4 reordered indirect
+};
+bool raw_stub_detect(const uint8_t* bytes, size_t len, RawStubInfo& out);
 struct RawSyscallStats {
     uint32_t scans = 0;
     uint32_t regions_seen = 0;
     uint32_t stubs_found = 0;
     uint32_t stubs_patched = 0;
     uint32_t stubs_skipped = 0;
+    uint32_t stubs_indirect = 0;
 };
 // Baseline/new-region scanner for canonical direct-syscall stubs.
 size_t scan_raw_syscall_surveillance();

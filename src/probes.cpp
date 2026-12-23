@@ -385,6 +385,52 @@ uint32_t raw_stub_ssn_impl(const uint8_t* p, size_t len) {
     return ssn;
 }
 
+bool raw_stub_detect_impl(const uint8_t* p, size_t len, RawStubInfo& out) {
+    out = RawStubInfo{};
+    if (!p || len < 10) return false;
+    static constexpr uint8_t kHead[4] = {0x4C, 0x8B, 0xD1, 0xB8};
+    if (std::memcmp(p, kHead, sizeof(kHead)) == 0) {
+        uint32_t ssn = 0;
+        std::memcpy(&ssn, p + 4, sizeof(ssn));
+        if (p[8] == 0x0F && p[9] == 0x05) {
+            out.ssn = ssn;
+            out.style = 0;
+            out.len = (len >= 11 && p[10] == 0xC3) ? 11 : 10;
+            return true;
+        }
+        if (len >= 14 && p[8] == 0xFF && (p[9] == 0x25 || p[9] == 0x15)) {
+            out.ssn = ssn;
+            out.style = 1;
+            out.len = 14;
+            return true;
+        }
+        if (len >= 13 && p[8] == 0xE9) {
+            out.ssn = ssn;
+            out.style = 2;
+            out.len = 13;
+            return true;
+        }
+        return false;
+    }
+    if (p[0] == 0xB8 && len >= 11 && p[5] == 0x4C && p[6] == 0x8B && p[7] == 0xD1) {
+        uint32_t ssn = 0;
+        std::memcpy(&ssn, p + 1, sizeof(ssn));
+        if (p[8] == 0x0F && p[9] == 0x05) {
+            out.ssn = ssn;
+            out.style = 3;
+            out.len = (len >= 11 && p[10] == 0xC3) ? 11 : 10;
+            return true;
+        }
+        if (len >= 14 && p[8] == 0xFF && (p[9] == 0x25 || p[9] == 0x15)) {
+            out.ssn = ssn;
+            out.style = 4;
+            out.len = 14;
+            return true;
+        }
+    }
+    return false;
+}
+
 uint8_t* alloc_relay_page_near(uintptr_t anchor, size_t size) {
     if (size == 0) return nullptr;
     SYSTEM_INFO si{};
@@ -545,6 +591,7 @@ std::atomic<uint32_t> g_raw_regions{0};
 std::atomic<uint32_t> g_raw_found{0};
 std::atomic<uint32_t> g_raw_patched{0};
 std::atomic<uint32_t> g_raw_skipped{0};
+std::atomic<uint32_t> g_raw_indirect{0};
 constexpr size_t RAW_SEEN_CAP = 4096;
 
 bool raw_region_known(const RawRegionKey& key) {
@@ -592,19 +639,81 @@ uint8_t* relay_for_ssn_snapshot(uint32_t ssn) {
     return nullptr;
 }
 
-void scan_exec_region(const RawRegionKey& key, uint32_t& found, uint32_t& patched, uint32_t& skipped) {
-    if (key.size < 11 || key.base > UINTPTR_MAX - key.size) return;
+void scan_exec_region(const RawRegionKey& key, uint32_t& found, uint32_t& patched, uint32_t& skipped,
+                      uint32_t& indirect) {
+    if (key.size < 10 || key.base > UINTPTR_MAX - key.size) return;
     uint8_t* base = reinterpret_cast<uint8_t*>(key.base);
     uint8_t* end = base + key.size;
     const uint8_t* p = base;
-    while (static_cast<size_t>(end - p) >= 11) {
-        const uint8_t* hit = static_cast<const uint8_t*>(std::memchr(p, 0x4C, static_cast<size_t>(end - p) - 10));
+    while (static_cast<size_t>(end - p) >= 10) {
+        const size_t avail = static_cast<size_t>(end - p);
+        const uint8_t* h4c = static_cast<const uint8_t*>(std::memchr(p, 0x4C, avail));
+        const uint8_t* hb8 = static_cast<const uint8_t*>(std::memchr(p, 0xB8, avail));
+        const uint8_t* hff = static_cast<const uint8_t*>(std::memchr(p, 0xFF, avail));
+        const uint8_t* hit = nullptr;
+        auto take = [&](const uint8_t* cand) { if (cand && (!hit || cand < hit)) hit = cand; };
+        take(h4c);
+        take(hb8);
+        take(hff);
         if (!hit) break;
-        const uint32_t ssn = raw_stub_ssn_impl(hit, 11);
-        if (ssn != RAW_STUB_INVALID) {
+        if (hit == hff && static_cast<size_t>(end - hit) >= 6 && hit[1] == 0x25) {
+            int32_t disp = 0;
+            std::memcpy(&disp, hit + 2, sizeof(disp));
+            const uint8_t* slot = hit + 6 + disp;
+            if (slot >= base && slot + 8 <= end) {
+                uintptr_t target = 0;
+                std::memcpy(&target, slot, sizeof(target));
+                const uint8_t* tgt = reinterpret_cast<const uint8_t*>(target);
+                MEMORY_BASIC_INFORMATION tmi{};
+                const bool readable = tgt && VirtualQuery(tgt, &tmi, sizeof(tmi)) == sizeof(tmi) &&
+                                      tmi.State == MEM_COMMIT && !(tmi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+                                      (tmi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                                      PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                                      PAGE_EXECUTE_WRITECOPY)) &&
+                                      reinterpret_cast<uintptr_t>(tgt) + 14 <=
+                                          reinterpret_cast<uintptr_t>(tmi.BaseAddress) + tmi.RegionSize;
+                RawStubInfo tinfo{};
+                if (readable && raw_stub_detect_impl(tgt, 14, tinfo)) {
+                    ++found;
+                    ++indirect;
+                    uint8_t* relay = relay_for_ssn_snapshot(tinfo.ssn);
+                    bool did_patch = false;
+                    uint8_t* gadget = const_cast<uint8_t*>(hit);
+                    if (relay) {
+                        const int64_t diff = static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay)) -
+                                             static_cast<int64_t>(reinterpret_cast<uintptr_t>(gadget + 5));
+                        if (diff >= -2147483647LL - 1 && diff <= 2147483647LL) {
+                            uint8_t patch[6];
+                            patch[0] = 0xE9;
+                            const int32_t rel = static_cast<int32_t>(diff);
+                            std::memcpy(patch + 1, &rel, sizeof(rel));
+                            patch[5] = 0x90;
+                            did_patch = write_code_bytes(gadget, patch, sizeof(patch));
+                        }
+                    }
+                    if (did_patch) {
+                        ++patched;
+                    } else {
+                        ++skipped;
+                    }
+                    const uint64_t detail = (did_patch ? 1ULL : 0ULL) | (5ULL << 8) | (6ULL << 16);
+                    detlog::det(detlog::DetSource::Emulator, detlog::DetKind::RawSyscall,
+                                detlog::DetVerdict::Suspicious, EMU_RETURN_ADDRESS(),
+                                reinterpret_cast<uintptr_t>(gadget), tinfo.ssn, reinterpret_cast<uintptr_t>(relay),
+                                detail);
+                    p = hit + 6;
+                    continue;
+                }
+            }
+            p = hit + 1;
+            continue;
+        }
+        RawStubInfo info{};
+        if (raw_stub_detect_impl(hit, static_cast<size_t>(end - hit), info)) {
             ++found;
+            if (info.style == 1 || info.style == 2 || info.style == 4) ++indirect;
             uint8_t* stub = const_cast<uint8_t*>(hit);
-            uint8_t* relay = relay_for_ssn_snapshot(ssn);
+            uint8_t* relay = relay_for_ssn_snapshot(info.ssn);
             bool did_patch = false;
             if (relay) {
                 const int64_t diff = static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay)) -
@@ -623,10 +732,12 @@ void scan_exec_region(const RawRegionKey& key, uint32_t& found, uint32_t& patche
             } else {
                 ++skipped;
             }
+            const uint64_t detail = (did_patch ? 1ULL : 0ULL) | (static_cast<uint64_t>(info.style) << 8) |
+                                    (static_cast<uint64_t>(info.len) << 16);
             detlog::det(detlog::DetSource::Emulator, detlog::DetKind::RawSyscall, detlog::DetVerdict::Suspicious,
-                        EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(stub), ssn,
-                        reinterpret_cast<uintptr_t>(relay), did_patch ? 1 : 0);
-            p = hit + 11;
+                        EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(stub), info.ssn,
+                        reinterpret_cast<uintptr_t>(relay), detail);
+            p = hit + std::max<size_t>(info.len, 1);
             continue;
         }
         p = hit + 1;
@@ -2786,6 +2897,10 @@ uint32_t raw_stub_ssn(const uint8_t* bytes, size_t len) {
     return raw_stub_ssn_impl(bytes, len);
 }
 
+bool raw_stub_detect(const uint8_t* bytes, size_t len, RawStubInfo& out) {
+    return raw_stub_detect_impl(bytes, len, out);
+}
+
 bool find_nt_text_cave(uint8_t* module_base, size_t need, uintptr_t& cave, size_t& avail) {
     cave = 0;
     avail = 0;
@@ -2911,16 +3026,17 @@ size_t scan_raw_syscall_surveillance() {
         g_raw_regions.store(static_cast<uint32_t>(g_raw_seen.size()), std::memory_order_release);
         return 0;
     }
-    uint32_t found = 0, patched = 0, skipped = 0;
+    uint32_t found = 0, patched = 0, skipped = 0, indirect = 0;
     for (const auto& r : current) {
         if (raw_region_known(r)) continue;
         raw_region_remember(r);
-        scan_exec_region(r, found, patched, skipped);
+        scan_exec_region(r, found, patched, skipped, indirect);
     }
     g_raw_regions.store(static_cast<uint32_t>(g_raw_seen.size()), std::memory_order_release);
     g_raw_found.fetch_add(found, std::memory_order_relaxed);
     g_raw_patched.fetch_add(patched, std::memory_order_relaxed);
     g_raw_skipped.fetch_add(skipped, std::memory_order_relaxed);
+    g_raw_indirect.fetch_add(indirect, std::memory_order_relaxed);
     return found;
 }
 
@@ -2944,6 +3060,7 @@ void reset_raw_syscall_surveillance() {
     g_raw_found.store(0, std::memory_order_release);
     g_raw_patched.store(0, std::memory_order_release);
     g_raw_skipped.store(0, std::memory_order_release);
+    g_raw_indirect.store(0, std::memory_order_release);
 }
 
 RawSyscallStats raw_syscall_stats() {
@@ -2953,6 +3070,7 @@ RawSyscallStats raw_syscall_stats() {
     s.stubs_found = g_raw_found.load(std::memory_order_acquire);
     s.stubs_patched = g_raw_patched.load(std::memory_order_acquire);
     s.stubs_skipped = g_raw_skipped.load(std::memory_order_acquire);
+    s.stubs_indirect = g_raw_indirect.load(std::memory_order_acquire);
     return s;
 }
 

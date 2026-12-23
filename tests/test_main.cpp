@@ -1307,11 +1307,39 @@ void test_p2_hardening() {
     const uint8_t canonical[11] = {0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3};
     std::memcpy(rx + 0x100, canonical, 11);
     std::memcpy(rx + 0x104, &ssn, 4);
-    CHECK(probes::scan_raw_syscall_surveillance() >= 1);
+    // Indirect canonical stub: mov r10,rcx; mov eax,ssn; jmp qword ptr [rip+6]; qword relay
+    uint8_t indirect[14] = {0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xFF, 0x25, 0x06, 0, 0, 0};
+    std::memcpy(indirect + 4, &ssn, 4);
+    std::memcpy(rx + 0x180, indirect, 14);
+    // Reordered direct stub: mov eax,ssn; mov r10,rcx; syscall; ret
+    uint8_t reordered[11] = {0xB8, 0, 0, 0, 0, 0x4C, 0x8B, 0xD1, 0x0F, 0x05, 0xC3};
+    std::memcpy(reordered + 1, &ssn, 4);
+    std::memcpy(rx + 0x200, reordered, 11);
+    // FF 25 gadget jumping through a pointer to a canonical stub copy.
+    std::memcpy(rx + 0x280, canonical, 11);
+    std::memcpy(rx + 0x284, &ssn, 4);
+    const uint64_t tgt = reinterpret_cast<uint64_t>(rx + 0x280);
+    std::memcpy(rx + 0x2A0, &tgt, 8);
+    uint8_t gadget[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    const int32_t gdisp = static_cast<int32_t>((rx + 0x2A0) - (rx + 0x2C0 + 6));
+    std::memcpy(gadget + 2, &gdisp, 4);
+    std::memcpy(rx + 0x2C0, gadget, 6);
+
+    probes::RawStubInfo det{};
+    CHECK(probes::raw_stub_detect(indirect, 14, det) && det.style == 1 && det.ssn == ssn);
+    CHECK(probes::raw_stub_detect(reordered, 11, det) && det.style == 3 && det.ssn == ssn);
+    uint8_t canonical_ssn[11];
+    std::memcpy(canonical_ssn, canonical, 11);
+    std::memcpy(canonical_ssn + 4, &ssn, 4);
+    CHECK(probes::raw_stub_detect(canonical_ssn, 11, det) && det.style == 0 && det.ssn == ssn);
+    CHECK(!probes::raw_stub_detect(reinterpret_cast<const uint8_t*>("notastub"), 8, det));
+
+    CHECK(probes::scan_raw_syscall_surveillance() >= 4);
     probes::RawSyscallStats after = probes::raw_syscall_stats();
     CHECK(after.scans == 2);
-    CHECK(after.stubs_found >= 1);
-    CHECK(after.stubs_patched + after.stubs_skipped >= 1);
+    CHECK(after.stubs_found >= 4);
+    CHECK(after.stubs_indirect >= 2);
+    CHECK(after.stubs_patched + after.stubs_skipped >= 4);
     const bool patched_here = (rx[0x100] == 0xE9);
     if (patched_here) {
         CHECK(rx[0x100 + 10] == 0xC3);
