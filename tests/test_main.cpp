@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "crypto.hpp"
 #include "detlog.hpp"
+#include "emu_control.hpp"
 #include "hooks.hpp"
 #include "hwid.hpp"
 #include "image.hpp"
@@ -1269,6 +1270,41 @@ void test_stack_spoof() {
     ++g_pass;
 }
 
+void test_telemetry_abi() {
+    const orion::emu_api::Api* info = emu_control::api();
+    CHECK(info != nullptr);
+    CHECK(info->version == orion::emu_api::VERSION && info->version >= 2);
+    CHECK(info->telemetry != nullptr && info->recent_events != nullptr);
+
+    detlog::det(detlog::DetSource::Emulator, detlog::DetKind::DebugCheck, detlog::DetVerdict::Suspicious,
+                0x1234, 11, 22, 33, 44);
+    orion::emu_api::Telemetry t{};
+    CHECK(info->telemetry(nullptr) == 0);
+    t.size = 4;
+    CHECK(info->telemetry(&t) == 0);
+    t.size = sizeof(t);
+    CHECK(info->telemetry(&t) == 1);
+    CHECK(t.size == sizeof(t) && t.schema == 1);
+    CHECK(t.det_total >= 1 && t.det_suspicious >= 1);
+    CHECK(t.det_last_kind == static_cast<uint32_t>(detlog::DetKind::DebugCheck));
+    CHECK(t.det_last_verdict == static_cast<uint32_t>(detlog::DetVerdict::Suspicious));
+    CHECK(t.nt_monitored == 0 || t.nt_thunk_bad == 0);
+
+    orion::emu_api::TelemetryEvent evs[4]{};
+    CHECK(info->recent_events(nullptr, 4) == 0);
+    const uint32_t n = info->recent_events(evs, 4);
+    CHECK(n >= 1 && n <= 4);
+    bool found = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (evs[i].kind == static_cast<uint16_t>(detlog::DetKind::DebugCheck) && evs[i].a0 == 11 &&
+            evs[i].a1 == 22 && evs[i].a2 == 33 && evs[i].a3 == 44) {
+            found = true;
+        }
+    }
+    CHECK(found);
+    ++g_pass;
+}
+
 } // namespace
 
 void test_p2_hardening();
@@ -1293,6 +1329,7 @@ int main() {
     test_module_trust();
     test_response_integrity();
     test_stack_spoof();
+    test_telemetry_abi();
     test_p2_hardening();
     std::printf("C++ tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

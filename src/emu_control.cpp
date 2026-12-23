@@ -1,7 +1,9 @@
 #include "emu_control.hpp"
 #include "config.hpp"
 #include "detlog.hpp"
+#include "probes.hpp"
 #include "profile.hpp"
+#include "response.hpp"
 #include "state.hpp"
 #include "win.hpp"
 
@@ -66,6 +68,87 @@ const char* api_module_status() {
     return detlog::module_status();
 }
 
+int api_telemetry(orion::emu_api::Telemetry* out) {
+    if (!out || out->size < sizeof(orion::emu_api::Telemetry)) return 0;
+    orion::emu_api::Telemetry t{};
+    t.size = sizeof(orion::emu_api::Telemetry);
+    t.schema = 1;
+    t.uptime_ms = detlog::boot_ms();
+
+    detlog::Stats det{};
+    detlog::det_stats(det);
+    t.det_total = det.total;
+    t.det_suspicious = det.suspicious;
+    t.det_confirmed = det.confirmed;
+    t.det_self_seen = det.self_seen;
+    t.det_debug_checks = det.debug_checks;
+    t.det_mem_scans = det.mem_scans;
+    t.det_mod_enums = det.mod_enums;
+    t.det_thread_stack = det.thread_stack;
+    t.det_timing_probes = det.timing_probes;
+    t.det_hwid_reads = det.hwid_reads;
+    t.det_svc_events = det.svc_events;
+    t.det_heat = detlog::det_heat();
+    t.det_events = detlog::det_events();
+    t.det_rate_drop = detlog::det_rate_drop();
+    t.det_last_rva = det.last_rva;
+    t.det_last_source = static_cast<uint32_t>(det.last_source);
+    t.det_last_kind = static_cast<uint32_t>(det.last_kind);
+    t.det_last_verdict = static_cast<uint32_t>(det.last_verdict);
+
+    const response::Stats resp = response::stats();
+    t.resp_triggers = resp.triggers;
+    t.resp_suspicious = resp.suspicious;
+    t.resp_confirmed = resp.confirmed;
+    t.integrity_checks = resp.integrity_checks;
+    t.integrity_mismatches = resp.integrity_mismatches;
+    t.integrity_repairs = resp.integrity_repairs;
+    t.integrity_checks_failed = resp.checks_failed;
+    t.resp_last_trigger_ms = resp.last_trigger_ms;
+    t.resp_boost_until_ms = resp.boost_until_ms;
+
+    const probes::RawSyscallStats raw = probes::raw_syscall_stats();
+    t.raw_scans = raw.scans;
+    t.raw_regions = raw.regions_seen;
+    t.raw_stubs_found = raw.stubs_found;
+    t.raw_stubs_patched = raw.stubs_patched;
+    t.raw_stubs_skipped = raw.stubs_skipped;
+    t.raw_stubs_indirect = raw.stubs_indirect;
+
+    const probes::IntegrityStats nt = probes::verify_nt_integrity(false);
+    t.nt_monitored = nt.monitored;
+    t.nt_mismatches = nt.mismatches;
+    t.nt_thunk_bad = nt.thunk_bad;
+
+    t.health_flags = (response::boost_active() ? 1u : 0u) | (nt.mismatches == 0 ? 2u : 0u);
+    *out = t;
+    return 1;
+}
+
+uint32_t api_recent_events(orion::emu_api::TelemetryEvent* out, uint32_t cap) {
+    if (!out || cap == 0) return 0;
+    constexpr uint32_t MAX_BATCH = 32;
+    if (cap > MAX_BATCH) cap = MAX_BATCH;
+    detlog::DetEvent evs[MAX_BATCH]{};
+    const uint32_t n = detlog::recent_events(evs, cap);
+    for (uint32_t i = 0; i < n; ++i) {
+        orion::emu_api::TelemetryEvent& dst = out[i];
+        std::memset(&dst, 0, sizeof(dst));
+        dst.tick = evs[i].tick;
+        dst.caller = evs[i].caller;
+        dst.a0 = evs[i].a0;
+        dst.a1 = evs[i].a1;
+        dst.a2 = evs[i].a2;
+        dst.a3 = evs[i].a3;
+        dst.tid = evs[i].tid;
+        dst.kind = evs[i].kind;
+        dst.source = evs[i].source;
+        dst.verdict = evs[i].verdict;
+        dst.seq = evs[i].seq;
+    }
+    return n;
+}
+
 orion::emu_api::Api build_api() {
     orion::emu_api::Api table{};
     table.version = orion::emu_api::VERSION;
@@ -79,6 +162,8 @@ orion::emu_api::Api build_api() {
     table.status = api_status;
     table.build = profile::CLIENT_BUILD;
     table.module_status = api_module_status;
+    table.telemetry = api_telemetry;
+    table.recent_events = api_recent_events;
     return table;
 }
 

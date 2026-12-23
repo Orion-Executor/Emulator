@@ -424,9 +424,13 @@ struct DetLockGuard {
     }
 };
 
+void push_recent(DetSource source, DetKind kind, DetVerdict verdict, uintptr_t caller, uint64_t a0,
+                 uint64_t a1, uint64_t a2, uint64_t a3);
+
 void det(DetSource source, DetKind kind, DetVerdict verdict, uintptr_t caller, uint64_t a0, uint64_t a1, uint64_t a2,
          uint64_t a3) {
     record_stat(source, kind, verdict, caller);
+    push_recent(source, kind, verdict, caller, a0, a1, a2, a3);
     if (verdict != DetVerdict::Observed) response::observe(kind, verdict);
     if (!g_active.load(std::memory_order_acquire)) return;
     const uint32_t tid = GetCurrentThreadId();
@@ -704,6 +708,39 @@ struct AtomicStats {
     std::atomic<uint8_t> last_verdict{0};
 };
 AtomicStats g_stats;
+
+constexpr size_t RECENT_CAP = 32;
+DetEvent g_recent[RECENT_CAP]{};
+std::atomic<uint64_t> g_recent_seq{0};
+
+void push_recent(DetSource source, DetKind kind, DetVerdict verdict, uintptr_t caller, uint64_t a0,
+                 uint64_t a1, uint64_t a2, uint64_t a3) {
+    uint64_t s = g_recent_seq.load(std::memory_order_acquire);
+    for (;;) {
+        if ((s & 1u) != 0) {
+            YieldProcessor();
+            s = g_recent_seq.load(std::memory_order_acquire);
+            continue;
+        }
+        if (g_recent_seq.compare_exchange_weak(s, s + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
+    DetEvent ev{};
+    ev.tick = GetTickCount64();
+    ev.caller = caller;
+    ev.a0 = a0;
+    ev.a1 = a1;
+    ev.a2 = a2;
+    ev.a3 = a3;
+    ev.tid = GetCurrentThreadId();
+    ev.kind = static_cast<uint16_t>(kind);
+    ev.source = static_cast<uint8_t>(source);
+    ev.verdict = static_cast<uint8_t>(verdict);
+    ev.seq = static_cast<uint32_t>(s >> 1);
+    g_recent[(s >> 1) % RECENT_CAP] = ev;
+    g_recent_seq.store(s + 2, std::memory_order_release);
+}
 
 void record_stat(DetSource source, DetKind kind, DetVerdict verdict, uintptr_t caller) {
     if (kind == DetKind::TimingProbe) {
@@ -1367,6 +1404,32 @@ void det_stats(Stats& out) {
     out.last_kind = static_cast<DetKind>(g_stats.last_kind.load(std::memory_order_acquire));
     out.last_verdict = static_cast<DetVerdict>(g_stats.last_verdict.load(std::memory_order_acquire));
 }
+uint32_t recent_events(DetEvent* out, uint32_t cap) {
+    if (!out || cap == 0) return 0;
+    DetEvent local[RECENT_CAP]{};
+    uint64_t s1 = 0;
+    uint64_t s2 = 0;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        s1 = g_recent_seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0) {
+            YieldProcessor();
+            continue;
+        }
+        std::memcpy(local, g_recent, sizeof(local));
+        s2 = g_recent_seq.load(std::memory_order_acquire);
+        if (s1 == s2) break;
+        s1 = s2;
+    }
+    if ((s1 & 1u) != 0 || s1 != s2) return 0;
+    const uint64_t total = s1 >> 1;
+    const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(std::min<uint64_t>(cap, total), RECENT_CAP));
+    const uint64_t start = total - count;
+    for (uint32_t i = 0; i < count; ++i) {
+        out[i] = local[(start + i) % RECENT_CAP];
+    }
+    return count;
+}
+
 void det_log_state(uintptr_t& handle, uint64_t& bytes, uint32_t& fail, uint32_t& err) {
     handle = reinterpret_cast<uintptr_t>(g_sink.log);
     bytes = g_sink.log_bytes;

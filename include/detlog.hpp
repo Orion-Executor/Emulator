@@ -144,6 +144,9 @@ uint32_t det_heat();
 uint32_t det_events();
 uint32_t det_rate_drop();
 void det_stats(Stats& out);
+// Copies up to `cap` recent detection events (oldest first) from a lock-free
+// ring that is kept even when the shared-memory diagnostics ring is inactive.
+uint32_t recent_events(DetEvent* out, uint32_t cap);
 void det_log_state(uintptr_t& handle, uint64_t& bytes, uint32_t& fail, uint32_t& err);
 
 const char* kind_name(DetKind kind);
