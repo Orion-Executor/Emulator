@@ -285,8 +285,11 @@ compiled defaults  <  HKCU\Software\Emu4080  <  emu.ini  <  EMU_* environment va
 | --- | --- | --- |
 | `load_module` | `true` | Loads secondary payload DLLs after initialization. |
 | `module_dll` | `module.dll` | Relative to the DLL directory, absolute path, or a comma/semicolon-separated list. Sibling `modules/*.dll` files are also considered. |
+| `module_sha256` | *(empty)* | Comma/semicolon/space-separated SHA-256 file digests accepted for module loads. |
+| `module_signers` | *(empty)* | Comma/semicolon/space-separated SHA-256 certificate thumbprints accepted for valid Authenticode signers. |
+| `module_require_signed` | `false` | Rejects unsigned or untrusted modules even when no pin list is configured. |
 
-`EMU_*` environment variables are read during configuration load and then removed from the process environment. `EMU_MODULE_DLL` can override the module path for the current process.
+`EMU_*` environment variables are read during configuration load and then removed from the process environment. `EMU_MODULE_DLL`, `EMU_MODULE_SHA256`, `EMU_MODULE_SIGNERS` and `EMU_MODULE_REQUIRE_SIGNED` can override the module policy for the current process.
 
 ---
 
@@ -315,8 +318,11 @@ With `stealth = true`, diagnostics stay in memory:
 - Wrapped `Nt*`/`Zw*` exports are patched in `ntdll.dll` itself. When `ntdll.dll` `.text` has sufficient committed, executable, zero-filled slack beyond `VirtualSize`, each export gets a 5-byte `E9 rel32` jump to a 14-byte `FF 25` relay thunk in that slack (preserving the rest of the prologue). Otherwise the install falls back to the 16-byte absolute jump. The original prologue plus jump-back is kept in this image's `MEM_IMAGE` `.tramp` pool. Trampolines are built before any ntdll export is patched and the pool ends RX, avoiding persistent private RWX allocations.
 - Calls resolved through PEB/export walking, `LdrGetProcedureAddress`, or direct ntdll exports hit the same wrappers even when they bypass the host IAT and `GetProcAddress`.
 - Canonical direct-syscall stubs (`mov r10, rcx; mov eax, SSN; syscall; ret`) found in the host executable's code sections are rewritten in place to tail-jump through an RX relay page into the wrapper matching the SSN. The relay prefers the image `.tramp` pool and falls back to a nearby hidden RX page.
-- Raw-syscall surveillance baselines committed executable regions and, once per second from the violation watchdog, scans newly appearing executable pages for canonical stubs. Matching SSNs are redirected through the relay when reachable and recorded as `DetKind::RawSyscall`; unreachable or unwrapped stubs are counted as skipped.
+- Raw-syscall surveillance baselines committed executable regions and, once per second from the violation watchdog, scans newly appearing executable pages for direct and indirect raw-syscall stub styles: canonical `mov r10,rcx; mov eax,SSN`, `FF 25`/`FF 15` pointer jumps, relative `E9` jumps, reordered `mov eax,SSN; mov r10,rcx`, and `FF 25` gadgets that point at a syscall stub. Matching SSNs are redirected through the relay when reachable and recorded as `DetKind::RawSyscall`; unreachable or unwrapped stubs are counted as skipped.
 - Page-protection changes use `PAGE_READWRITE` for non-executable pages and a transient `PAGE_EXECUTE_READWRITE` window for executable pages, restoring the original protection immediately; no page is left RWX.
+- Installed ntdll patches and cave thunks are recorded as integrity records. The violation watchdog verifies them on a 1 s boosted / 5 s normal cadence, repairs drifted bytes in place, and logs `response: integrity mismatch=... repaired=... monitored=...`. Patch installs use a verified multi-op transaction that rolls back every applied op if planning or any write fails, with a boot selftest.
+- Native wrapper forwards use ntdll `add rsp,0x20/0x28; ret` and `pop rsp; ret` gadgets to build a synthetic return-address frame, keeping intermediate callee return addresses out of the hidden module on the stack.
+- Non-observed detections feed a lock-free adaptive response queue that raises watchdog cadence for 15 s; runtime telemetry exposes trigger counts, integrity checks/repairs, raw-syscall counters and recent events through the v2 `Api` table.
 - `syscall` instructions assembled or generated at runtime, non-canonical stubs, and raw syscalls issued outside the host image remain outside user-mode interception reach.
 
 ### Introspection Surface
@@ -459,7 +465,7 @@ Snapshots include the `ScriptContext`, both raw Luau flag words, combined guard 
 
 `include/emu_api.hpp` defines the control ABI handed to `Module.dll` through `orion_emu_attach`.
 
-- ABI version: `1`
+- ABI version: `2` (appends telemetry queries after the v1 prefix; existing v1 fields keep their offsets)
 - Attach export: `orion_emu_attach`
 - The emulator owns one static `Api` instance and passes its pointer immediately after `LoadLibraryW`.
 
@@ -475,6 +481,8 @@ Snapshots include the `ScriptContext`, both raw Luau flag words, combined guard 
 | `status` | Copy the in-memory status snapshot. |
 | `build` | Target client build info. |
 | `module_status` | Current module loading status. |
+| `telemetry` | Snapshot of detection stats, adaptive-response counters, integrity health, raw-syscall counters and uptime. |
+| `recent_events` | Copy up to 32 recent detection events (`TelemetryEvent`), oldest first, from a lock-free ring kept even in stealth. |
 
 The ABI is layout-stable and compiled independently on both sides. Keep `include/emu_api.hpp` and `module/src/core/emulator/emu_api.hpp` in sync when changing it.
 
@@ -524,8 +532,9 @@ Builds and runs `build/emulator_tests.exe`. The unit suite covers:
 - Init scan behavior.
 - zstd payload decoding, including malformed frames, truncation and output-size limits.
 - Crypto helpers.
-- Module trust boundaries and memory hashing/permission checks.
-- Robustness and P2 hardening: malformed PE boot, invalid payload, multi-candidate resolver behavior, ntdll compact/full patch planning, `.text` cave validation, and synthetic RX-page raw-syscall surveillance.
+- Module trust boundaries, memory hashing/permission checks, and Authenticode verification (valid system signer, unsigned binary, tampered signed copy).
+- Robustness and P2/P3 hardening: malformed PE boot, invalid payload, multi-candidate resolver scoring and backup signatures, ntdll compact/full patch planning, `.text` cave validation, synthetic RX-page raw-syscall surveillance with indirect/reordered/gadget stubs, adaptive response + integrity transaction rollback, ntdll-gadget stack spoofing, and telemetry ABI queries.
+- Latest native suite result: **21 passed, 0 failed**.
 
 ### Profile and Artifact Validation
 

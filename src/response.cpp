@@ -2,6 +2,8 @@
 
 #include "detlog.hpp"
 #include "probes.hpp"
+#include "state.hpp"
+#include "violation.hpp"
 
 #include <atomic>
 
@@ -68,6 +70,9 @@ bool service() {
         return false;
     }
 
+    // Adaptive actions: repair ntdll patches, sweep DR watchpoints, rescan
+    // raw stubs, and re-run the live Luau guard/profile refresh so the
+    // detector noise also tightens the surfaces it probed.
     const probes::IntegrityStats st = probes::verify_nt_integrity(true);
     g_checks.fetch_add(1, std::memory_order_relaxed);
     g_checks_failed.fetch_add(st.mismatches, std::memory_order_relaxed);
@@ -76,6 +81,10 @@ bool service() {
         detlog::trace_fmt("response: integrity mismatch=%u repaired=%u monitored=%u", st.mismatches, st.repaired,
                           st.monitored);
     }
+    probes::service_dr_arming();
+    if ((pending & 2u) != 0) probes::scan_raw_syscall_surveillance();
+    violation::Snapshot snap{};
+    violation::refresh(reinterpret_cast<uintptr_t>(state::base()), snap);
     return true;
 }
 

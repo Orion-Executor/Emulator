@@ -6,6 +6,37 @@ All notable changes for **2026-12-22** and **2026-12-23** are documented here.
 
 Baseline client: `0.751.0.7511602` (`version-c1f9d027352b4852`).
 
+### Defense-in-Depth Hardening P3 (2026-12-23)
+
+- **Adaptive response engine**: `detlog::det` feeds non-observed detections
+  into a lock-free `response` queue; the watchdog boosts to a 1 s cadence for
+  15 s after a trigger and services deferred actions from `response::service`.
+- **Self-integrity watchdog**: installed ntdll patches and cave thunks are
+  recorded and verified/repair on the watchdog cadence; boot logs
+  `nt integrity monitored=<n> mismatches=<n> thunk_bad=<n>`.
+- **Indirect/synthetic syscall coverage**: raw-syscall scanning now recognizes
+  indirect `FF 25`/`FF 15`, relative `E9`, reordered, and `FF 25` gadget stubs
+  that target a syscall stub, with `RawSyscallStats::stubs_indirect`.
+- **Stack spoofing**: native wrapper forwards use ntdll `add rsp,0x20/0x28; ret`
+  and `pop rsp; ret` gadgets to synthesize return-address frames outside the
+  hidden module; exercised by direct asm and C++ callee tests.
+- **Crash-safe patch transaction**: multi-op `patch_transaction_apply` verifies
+  every write and rolls back all applied ops on failure; a boot selftest runs a
+  forced-failure cycle on a private page.
+- **Update-resilience scoring**: `resolver::find_scored_site` ranks AOB
+  candidates by RIP-relative in-image targets, padding boundaries and alignment,
+  rejects ambiguous ties, and falls back to trimmed backup signatures.
+- **Runtime telemetry ABI**: `emu_api` v2 appends `Api::telemetry` and
+  `Api::recent_events` after the unchanged v1 prefix, exposing detection stats,
+  response counters, integrity health, raw-syscall counters, uptime and up to
+  32 recent events from a lock-free ring kept in stealth.
+- **Stronger module trust pinning**: `module_trust::verify_signature` runs
+  Authenticode `WinVerifyTrust` and extracts the leaf signer SHA-256
+  thumbprint; `module_signers` / `module_require_signed` policy rejects
+  unsigned or untrusted modules when demanded, while unsigned modules remain
+  compatible when unpinned. Native suite reached **21 passed, 0 failed** and
+  validate/smoke remained 11/11 and 8/8.
+
 ### Defense-in-Depth Hardening P0/P1/P2 (2026-12-23)
 
 - **Adaptive resolver source tracking (P0)**: `resolver::Layout::discovered_mask`
