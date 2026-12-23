@@ -145,6 +145,88 @@ uint32_t find_unique_rva(const uint8_t* data, size_t len, uint32_t base_rva, con
     return base_rva + static_cast<uint32_t>(offs[0]);
 }
 
+bool padding_byte(uint8_t b) {
+    return b == 0xCC || b == 0x90 || b == 0xC3 || b == 0x00;
+}
+
+int structural_score(const uint8_t* data, size_t len, size_t off, const uint8_t* mask, size_t plen,
+                     uint32_t base_rva, uint32_t image_size) {
+    int score = 0;
+    if (off > 0 && padding_byte(data[off - 1])) ++score;
+    if (off + plen < len && padding_byte(data[off + plen])) ++score;
+    if ((off & 15u) == 0) {
+        ++score;
+    } else if ((off & 3u) == 0) {
+        ++score;
+    }
+    size_t i = 0;
+    while (i + 4 <= plen) {
+        if (mask[i] == 0 && mask[i + 1] == 0 && mask[i + 2] == 0 && mask[i + 3] == 0 &&
+            (i == 0 || mask[i - 1] != 0) && (i + 4 >= plen || mask[i + 4] != 0)) {
+            int32_t disp = 0;
+            std::memcpy(&disp, data + off + i, sizeof(disp));
+            const int64_t target = static_cast<int64_t>(base_rva) + static_cast<int64_t>(off) +
+                                   static_cast<int64_t>(i) + 4 + disp;
+            if (target >= 0 && target < static_cast<int64_t>(image_size)) score += 5;
+            i += 4;
+        } else {
+            ++i;
+        }
+    }
+    return score;
+}
+
+uint32_t find_scored_candidates(const uint8_t* data, size_t len, uint32_t base_rva, uint32_t image_size,
+                                const uint8_t* pat, const uint8_t* mask, size_t plen) {
+    if (!data || !pat || !mask || plen == 0 || len < plen) return 0;
+    std::vector<size_t> offs;
+    offs.reserve(64);
+    const size_t limit = len - plen;
+    size_t pos = 0;
+    while (pos <= limit && offs.size() < 64) {
+        size_t at = pos;
+        if (mask[0] != 0) {
+            const void* hit = std::memchr(data + pos, pat[0], limit - pos + 1);
+            if (!hit) break;
+            at = static_cast<size_t>(static_cast<const uint8_t*>(hit) - data);
+        }
+        bool ok = true;
+        for (size_t i = 0; i < plen; ++i) {
+            if (mask[i] != 0 && data[at + i] != pat[i]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) offs.push_back(at);
+        pos = at + 1;
+    }
+    if (offs.empty()) return 0;
+    int best = -1000000;
+    int second = -1000000;
+    size_t best_off = 0;
+    for (size_t off : offs) {
+        const int s = structural_score(data, len, off, mask, plen, base_rva, image_size);
+        if (s > best) {
+            second = best;
+            best = s;
+            best_off = off;
+        } else if (s > second) {
+            second = s;
+        }
+    }
+    if (offs.size() > 1 && best == second) return 0;
+    return base_rva + static_cast<uint32_t>(best_off);
+}
+
+uint32_t find_scored_site_impl(const uint8_t* data, size_t len, uint32_t base_rva, uint32_t image_size,
+                               const uint8_t* pat, const uint8_t* mask, size_t plen, const uint8_t* backup_pat,
+                               const uint8_t* backup_mask, size_t backup_len) {
+    uint32_t primary = find_scored_candidates(data, len, base_rva, image_size, pat, mask, plen);
+    if (primary != 0) return primary;
+    if (!backup_pat || !backup_mask || backup_len == 0) return 0;
+    return find_scored_candidates(data, len, base_rva, image_size, backup_pat, backup_mask, backup_len);
+}
+
 bool valid_ptr(uint64_t p) {
     return p >= 0x10000 && p < 0x00007FFFFFFE0000ULL;
 }
@@ -488,12 +570,15 @@ bool discover_imports(uint8_t* base, Layout& L) {
 
 uint32_t discover_proxy(const uint8_t* text, size_t len, uint32_t rva0, uint32_t image_size) {
     if (!text || len < sizeof(kProxyPat) || image_size == 0) return 0;
-    size_t offs[2]{};
-    const size_t found = scan_pattern(text, len, kProxyPat, kProxyMask, sizeof(kProxyPat), offs, 2);
-    if (found != 1) return 0;
+    const uint32_t hit = find_scored_site_impl(text, len, rva0, image_size, kProxyPat, kProxyMask,
+                                               sizeof(kProxyPat), kProxyPat + 1, kProxyMask + 1,
+                                               sizeof(kProxyPat) - 1);
+    if (hit == 0) return 0;
+    const size_t off = static_cast<size_t>(hit - rva0);
+    if (off + sizeof(kProxyPat) > len) return 0;
     int32_t disp = 0;
-    std::memcpy(&disp, text + offs[0] + 3, 4);
-    const int64_t tgt = static_cast<int64_t>(rva0) + static_cast<int64_t>(offs[0]) + 7 + disp;
+    std::memcpy(&disp, text + off + 3, 4);
+    const int64_t tgt = static_cast<int64_t>(rva0) + static_cast<int64_t>(off) + 7 + disp;
     if (tgt < static_cast<int64_t>(rva0 + len) || tgt >= static_cast<int64_t>(image_size)) return 0;
     return static_cast<uint32_t>(tgt);
 }
@@ -612,6 +697,13 @@ bool discover_arbiter(uintptr_t base, uintptr_t arbiter, uintptr_t ctx, Structur
 }
 
 } // namespace
+
+uint32_t find_scored_site(const uint8_t* data, size_t len, uint32_t base_rva, uint32_t image_size,
+                          const uint8_t* pat, const uint8_t* mask, size_t plen, const uint8_t* backup_pat,
+                          const uint8_t* backup_mask, size_t backup_len) {
+    return find_scored_site_impl(data, len, base_rva, image_size, pat, mask, plen, backup_pat, backup_mask,
+                                 backup_len);
+}
 
 Layout layout() {
     return layout_unlocked_copy();
@@ -762,7 +854,10 @@ bool resolve_payload(const uint8_t* payload_data, size_t payload_len) {
     const uint32_t rva0 = text_rva;
 
     auto site = [&](const uint8_t* pat, const uint8_t* mask, size_t plen) -> uint32_t {
-        return find_unique_rva(text, scan_len, rva0, pat, mask, plen);
+        const uint8_t* bak = plen > 8 ? pat + 2 : nullptr;
+        const uint8_t* bmask = plen > 8 ? mask + 2 : nullptr;
+        const size_t blen = plen > 8 ? plen - 2 : 0;
+        return find_scored_site_impl(text, scan_len, rva0, image_size, pat, mask, plen, bak, bmask, blen);
     };
 
     L.discovered_mask &= ~src::PAYLOAD;

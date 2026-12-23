@@ -734,6 +734,47 @@ void test_init_scan() {
     ++g_pass;
 }
 
+void test_resolver_scoring() {
+    static constexpr uint8_t kPat[] = {0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xC3};
+    static constexpr uint8_t kMask[] = {1, 1, 1, 0, 0, 0, 0, 1};
+    std::vector<uint8_t> buf(0x400, 0xCC);
+    // Candidate A at 0x80 has a wildcard displacement pointing outside image.
+    std::memcpy(buf.data() + 0x80, kPat, sizeof(kPat));
+    int32_t bad_disp = 0x70000000;
+    std::memcpy(buf.data() + 0x83, &bad_disp, 4);
+    // Candidate B at 0x100 points inside the image; structural score picks it.
+    std::memcpy(buf.data() + 0x100, kPat, sizeof(kPat));
+    int32_t good_disp = static_cast<int32_t>(0x1500 - (0x1000 + 0x100 + 7));
+    std::memcpy(buf.data() + 0x103, &good_disp, 4);
+    uint32_t r = resolver::find_scored_site(buf.data(), buf.size(), 0x1000, 0x2000, kPat, kMask, sizeof(kPat),
+                                            nullptr, nullptr, 0);
+    CHECK(r == 0x1100);
+
+    // Two equally plausible candidates are rejected as ambiguous.
+    std::memcpy(buf.data() + 0x80, kPat, sizeof(kPat));
+    const int32_t good_a = static_cast<int32_t>(0x1400 - (0x1000 + 0x80 + 7));
+    std::memcpy(buf.data() + 0x83, &good_a, 4);
+    std::vector<uint8_t> tie(0x300, 0x90);
+    std::memcpy(tie.data() + 0x80, kPat, sizeof(kPat));
+    std::memcpy(tie.data() + 0x83, &good_a, 4);
+    std::memcpy(tie.data() + 0x180, kPat, sizeof(kPat));
+    const int32_t good_b = static_cast<int32_t>(0x1400 - (0x1000 + 0x180 + 7));
+    std::memcpy(tie.data() + 0x183, &good_b, 4);
+    CHECK(resolver::find_scored_site(tie.data(), tie.size(), 0x1000, 0x2000, kPat, kMask, sizeof(kPat), nullptr,
+                                     nullptr, 0) == 0);
+
+    // Primary signature absent; trimmed backup signature recovers the site.
+    std::vector<uint8_t> bak(0x300, 0xCC);
+    bak[0x40] = 0x8D;
+    std::memcpy(bak.data() + 0x41, kPat + 2, sizeof(kPat) - 2);
+    const int32_t bak_disp = static_cast<int32_t>(0x1800 - (0x1000 + 0x41 + 5));
+    std::memcpy(bak.data() + 0x42, &bak_disp, 4);
+    r = resolver::find_scored_site(bak.data(), bak.size(), 0x1000, 0x2000, kPat, kMask, sizeof(kPat), kPat + 2,
+                                   kMask + 2, sizeof(kPat) - 2);
+    CHECK(r == 0x1041);
+    ++g_pass;
+}
+
 void test_resolver() {
     resolver::reset_all();
     {
@@ -1245,6 +1286,7 @@ int main() {
     test_violation();
     test_init_scan();
     test_resolver();
+    test_resolver_scoring();
     test_resolver_runtime();
     test_zstd_payload();
     test_crypto();

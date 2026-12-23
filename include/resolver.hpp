@@ -136,6 +136,14 @@ bool resolve_arbiter(uintptr_t base, uintptr_t ctx);
 // profile manifest.
 size_t import_sites(ImportSite* out, size_t cap);
 
+// Scores every AOB candidate by structural evidence (RIP-relative targets
+// inside the image, padding boundaries, alignment) and returns the winning
+// RVA only when it is unambiguous. Falls back to a shorter backup signature
+// when the primary signature has no candidates.
+uint32_t find_scored_site(const uint8_t* data, size_t len, uint32_t base_rva, uint32_t image_size,
+                          const uint8_t* pat, const uint8_t* mask, size_t plen, const uint8_t* backup_pat,
+                          const uint8_t* backup_mask, size_t backup_len);
+
 Structure structure();
 void set_structure(const Structure& s);
 void reset_structure();
