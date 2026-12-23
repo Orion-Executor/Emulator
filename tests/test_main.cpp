@@ -20,6 +20,7 @@
 #include "zstd.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -1352,6 +1353,64 @@ void test_tls_and_ldr_notify() {
     ++g_pass;
 }
 
+void test_dr_arming_repair() {
+    auto* scratch = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    CHECK(scratch != nullptr);
+    const uint64_t target = reinterpret_cast<uint64_t>(scratch);
+
+    std::atomic<int> stop{0};
+    DWORD worker_tid = 0;
+    HANDLE worker = CreateThread(
+        nullptr, 0,
+        [](LPVOID p) -> DWORD {
+            auto* flag = static_cast<std::atomic<int>*>(p);
+            while (flag->load(std::memory_order_acquire) == 0) Sleep(5);
+            return 0;
+        },
+        &stop, 0, &worker_tid);
+    CHECK(worker != nullptr && worker_tid != 0);
+
+    uint64_t dr0 = 0, dr7 = 0;
+    const probes::DrArmStats st0 = probes::dr_arming_stats();
+
+    // Self-arming is refused rather than deadlocking on SuspendThread.
+    CHECK(!probes::arm_thread_dr_test(GetCurrentThreadId(), target));
+
+    CHECK(probes::clear_thread_dr_test(worker_tid));
+    CHECK(probes::query_thread_dr_test(worker_tid, dr0, dr7));
+    CHECK(dr0 == 0);
+    CHECK(!(dr7 & 1ULL));
+
+    CHECK(probes::arm_thread_dr_test(worker_tid, target));
+    CHECK(probes::query_thread_dr_test(worker_tid, dr0, dr7));
+    CHECK(dr0 == target);
+    CHECK((dr7 & 0xD0001ULL) == 0xD0001ULL);
+    const probes::DrArmStats st1 = probes::dr_arming_stats();
+    CHECK(st1.armed == st0.armed + 1);
+
+    // Idempotent: re-arming an already-correct thread does not change counters.
+    CHECK(probes::arm_thread_dr_test(worker_tid, target));
+    const probes::DrArmStats st2 = probes::dr_arming_stats();
+    CHECK(st2.armed == st1.armed);
+
+    // Clearing DR0/DR7 is treated as cleared and repaired on the next arm.
+    CHECK(probes::clear_thread_dr_test(worker_tid));
+    CHECK(probes::arm_thread_dr_test(worker_tid, target));
+    CHECK(probes::query_thread_dr_test(worker_tid, dr0, dr7));
+    CHECK(dr0 == target);
+    const probes::DrArmStats st3 = probes::dr_arming_stats();
+    CHECK(st3.repaired == st2.repaired + 1);
+
+    CHECK(probes::clear_thread_dr_test(worker_tid));
+    CHECK(probes::query_thread_dr_test(worker_tid, dr0, dr7));
+    CHECK(dr0 == 0);
+    stop.store(1, std::memory_order_release);
+    WaitForSingleObject(worker, 5000);
+    CloseHandle(worker);
+    VirtualFree(scratch, 0, MEM_RELEASE);
+    ++g_pass;
+}
+
 void test_response_integrity() {
     response::reset();
     response::Stats s0 = response::stats();
@@ -1447,7 +1506,7 @@ void test_telemetry_abi() {
     CHECK(info->telemetry(&t) == 0);
     t.size = sizeof(t);
     CHECK(info->telemetry(&t) == 1);
-    CHECK(t.size == sizeof(t) && t.schema == 3);
+    CHECK(t.size == sizeof(t) && t.schema == 4);
     CHECK(t.det_total >= 1 && t.det_suspicious >= 1);
     CHECK(t.det_last_kind == static_cast<uint32_t>(detlog::DetKind::DebugCheck));
     CHECK(t.det_last_verdict == static_cast<uint32_t>(detlog::DetVerdict::Suspicious));
@@ -1492,6 +1551,7 @@ int main() {
     test_module_trust();
     test_module_trust_policy();
     test_tls_and_ldr_notify();
+    test_dr_arming_repair();
     test_response_integrity();
     test_stack_spoof();
     test_telemetry_abi();

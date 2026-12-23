@@ -74,7 +74,7 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
     if (!out || out->size < sizeof(orion::emu_api::Telemetry)) return 0;
     orion::emu_api::Telemetry t{};
     t.size = sizeof(orion::emu_api::Telemetry);
-    t.schema = 3;
+    t.schema = 4;
     t.uptime_ms = detlog::boot_ms();
 
     detlog::Stats det{};
@@ -142,6 +142,13 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
     t.ldr_dropped = ldr.dropped;
     t.tls_callbacks_ran = init::tls_callbacks_ran();
     t.tls_callbacks_skipped = init::tls_callbacks_skipped();
+
+    const probes::DrArmStats dr = probes::dr_arming_stats();
+    t.dr_sweeps = dr.sweeps;
+    t.dr_armed = dr.armed;
+    t.dr_verified = dr.verified;
+    t.dr_repaired = dr.repaired;
+    t.dr_cleared = dr.cleared;
 
     *out = t;
     return 1;

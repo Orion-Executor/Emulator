@@ -109,6 +109,12 @@ struct Telemetry
     uint32_t ldr_dropped;
     uint32_t tls_callbacks_ran;
     uint32_t tls_callbacks_skipped;
+
+    uint32_t dr_sweeps;
+    uint32_t dr_armed;
+    uint32_t dr_verified;
+    uint32_t dr_repaired;
+    uint32_t dr_cleared;
 };
 
 struct TelemetryEvent

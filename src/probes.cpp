@@ -3884,6 +3884,13 @@ std::atomic<DWORD> g_armed_tids[ARMED_SLOTS]{};
 std::mutex g_dr_sweep_mu;
 std::atomic<uint64_t> g_dr_last_sweep{0};
 constexpr uint64_t DR_SWEEP_INTERVAL_MS = 250;
+std::atomic<uint32_t> g_dr_sweeps{0};
+std::atomic<uint32_t> g_dr_armed{0};
+std::atomic<uint32_t> g_dr_verified{0};
+std::atomic<uint32_t> g_dr_repaired{0};
+std::atomic<uint32_t> g_dr_cleared{0};
+std::atomic<size_t> g_dr_verify_cursor{0};
+constexpr size_t DR_VERIFY_BATCH = 8;
 
 bool already_armed(DWORD tid) {
     for (const auto& slot : g_armed_tids) {
@@ -3922,6 +3929,8 @@ void prune_armed(const std::vector<DWORD>& live) {
 
 bool arm_thread_dr(DWORD tid, uint64_t target) {
     if (!tid || !target) return false;
+    // Suspending the calling thread would deadlock; callers only arm clients.
+    if (tid == GetCurrentThreadId()) return false;
     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
     if (!h) return false;
     bool armed = false;
@@ -3929,10 +3938,19 @@ bool arm_thread_dr(DWORD tid, uint64_t target) {
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         if (GetThreadContext(h, &ctx)) {
-            if (ctx.Dr0 == 0) {
+            if (ctx.Dr0 == target && (ctx.Dr7 & 0xD0001ULL) == 0xD0001ULL) {
+                // Already carries the stock watchpoint.
+                if (tid == GetCurrentThreadId()) g_dr_verified.fetch_add(1, std::memory_order_relaxed);
+                armed = true;
+            } else if (ctx.Dr0 == 0 || ctx.Dr0 == target) {
+                const bool was_cleared = ctx.Dr0 == 0 && (ctx.Dr7 & 1ULL) == 0;
                 ctx.Dr0 = target;
                 ctx.Dr7 = (ctx.Dr7 & ~0xD0001ULL) | 0xD0001ULL; // L0, write, 8 bytes
                 armed = SetThreadContext(h, &ctx) != FALSE;
+                if (armed) {
+                    g_dr_armed.fetch_add(1, std::memory_order_relaxed);
+                    if (was_cleared) g_dr_repaired.fetch_add(1, std::memory_order_relaxed);
+                }
             } else {
                 // Hyperion already installed its own watchpoint on this thread.
                 armed = true;
@@ -3944,9 +3962,55 @@ bool arm_thread_dr(DWORD tid, uint64_t target) {
     return armed;
 }
 
+// Reads DR0/DR7 without modifying them. Returns false when the thread cannot
+// be opened or its context queried.
+bool query_thread_dr(DWORD tid, uint64_t& dr0, uint64_t& dr7) {
+    if (!tid || tid == GetCurrentThreadId()) return false;
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tid);
+    if (!h) return false;
+    bool ok = false;
+    if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (GetThreadContext(h, &ctx)) {
+            dr0 = ctx.Dr0;
+            dr7 = ctx.Dr7;
+            ok = true;
+        }
+        ResumeThread(h);
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+// Rotating verification of already-armed threads. A client that clears DR
+// registers on a running thread is spotted and repaired without re-suspending
+// every thread on every sweep.
+void verify_armed_batch(uint64_t target) {
+    const size_t n = std::min<size_t>(ARMED_SLOTS, 512);
+    size_t cur = g_dr_verify_cursor.load(std::memory_order_relaxed);
+    size_t checked = 0;
+    for (size_t i = 0; i < n && checked < DR_VERIFY_BATCH; ++i) {
+        const size_t idx = (cur + i) % ARMED_SLOTS;
+        const DWORD tid = g_armed_tids[idx].load(std::memory_order_acquire);
+        if (tid == 0) continue;
+        ++checked;
+        uint64_t dr0 = 0, dr7 = 0;
+        if (!query_thread_dr(tid, dr0, dr7)) continue;
+        g_dr_verified.fetch_add(1, std::memory_order_relaxed);
+        if (dr0 == target && (dr7 & 0xD0001ULL) == 0xD0001ULL) continue;
+        if (dr0 == 0 || dr0 == target) {
+            g_dr_cleared.fetch_add(1, std::memory_order_relaxed);
+            arm_thread_dr(tid, target);
+        }
+    }
+    g_dr_verify_cursor.store((cur + checked) % n, std::memory_order_relaxed);
+}
+
 void sweep_client_threads(bool skip_self) {
     std::lock_guard<std::mutex> lock(g_dr_sweep_mu);
     g_dr_last_sweep.store(GetTickCount64(), std::memory_order_release);
+    g_dr_sweeps.fetch_add(1, std::memory_order_relaxed);
     const DWORD self = skip_self ? GetCurrentThreadId() : 0;
     const DWORD pid = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -3970,6 +4034,7 @@ void sweep_client_threads(bool skip_self) {
     }
     CloseHandle(snap);
     if (!live.empty()) prune_armed(live);
+    if (g_dr_target != 0) verify_armed_batch(g_dr_target);
 }
 
 } // namespace
@@ -3996,6 +4061,43 @@ void service_dr_arming() {
     const uint64_t last = g_dr_last_sweep.load(std::memory_order_acquire);
     if (last != 0 && now - last < DR_SWEEP_INTERVAL_MS) return;
     sweep_client_threads(true);
+}
+
+DrArmStats dr_arming_stats() {
+    DrArmStats s{};
+    s.sweeps = g_dr_sweeps.load(std::memory_order_acquire);
+    s.armed = g_dr_armed.load(std::memory_order_acquire);
+    s.verified = g_dr_verified.load(std::memory_order_acquire);
+    s.repaired = g_dr_repaired.load(std::memory_order_acquire);
+    s.cleared = g_dr_cleared.load(std::memory_order_acquire);
+    return s;
+}
+
+bool arm_thread_dr_test(DWORD tid, uint64_t target) {
+    return arm_thread_dr(tid, target);
+}
+
+bool query_thread_dr_test(DWORD tid, uint64_t& dr0, uint64_t& dr7) {
+    return query_thread_dr(tid, dr0, dr7);
+}
+
+bool clear_thread_dr_test(DWORD tid) {
+    if (!tid || tid == GetCurrentThreadId()) return false;
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
+    if (!h) return false;
+    bool ok = false;
+    if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (GetThreadContext(h, &ctx)) {
+            ctx.Dr0 = 0;
+            ctx.Dr7 &= ~0xD0001ULL;
+            ok = SetThreadContext(h, &ctx) != FALSE;
+        }
+        ResumeThread(h);
+    }
+    CloseHandle(h);
+    return ok;
 }
 
 bool query_committed_raw(const void* addr) {

@@ -24,6 +24,18 @@ struct LdrNotifyStats {
     uint32_t dropped = 0;
 };
 LdrNotifyStats ldr_notify_stats();
+struct DrArmStats {
+    uint32_t sweeps = 0;
+    uint32_t armed = 0;
+    uint32_t verified = 0;
+    uint32_t repaired = 0;
+    uint32_t cleared = 0;
+};
+DrArmStats dr_arming_stats();
+// Test surfaces for the DR arming helpers.
+bool arm_thread_dr_test(DWORD tid, uint64_t target);
+bool query_thread_dr_test(DWORD tid, uint64_t& dr0, uint64_t& dr7);
+bool clear_thread_dr_test(DWORD tid);
 // Queries the kernel for a region's state through the original NtQueryVirtualMemory
 // entry, bypassing hidden-region masking (for internal watchdog use only).
 bool query_committed_raw(const void* addr);
