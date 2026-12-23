@@ -47,6 +47,8 @@ std::atomic<bool> g_ini_loaded{false};
 std::atomic<bool> g_observe{false};
 wchar_t g_module_dll[1024] = L"module.dll";
 wchar_t g_module_pins[1024] = L"";
+wchar_t g_module_signers[1024] = L"";
+std::atomic<bool> g_module_require_signed{false};
 wchar_t g_self_dll_name[260] = L"";
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
@@ -194,6 +196,16 @@ void set_module_pins_w(ConfigValues& out, const wchar_t* val, size_t len) {
     out.module_sha256[len] = L'\0';
 }
 
+void set_module_signers_w(ConfigValues& out, const wchar_t* val, size_t len) {
+    trim_wide(val, len);
+    if (len == 0 || len >= 1024) return;
+    uint8_t parsed[module_trust::MAX_SLOTS][32]{};
+    size_t count = 0;
+    if (!module_trust::parse_pins(val, len, parsed, module_trust::MAX_SLOTS, count) || count == 0) return;
+    std::memcpy(out.module_signers, val, len * sizeof(wchar_t));
+    out.module_signers[len] = L'\0';
+}
+
 void apply_seed_w(ConfigValues& out, const wchar_t* val, size_t len) {
     trim_wide(val, len);
     if (len == 0 || w_ieq(val, len, L"auto") || w_ieq(val, len, L"random")) {
@@ -240,6 +252,11 @@ void apply_ini_kv(ConfigValues& out, const char* key, size_t klen, const char* v
         set_module_dll_w(out, wval, static_cast<size_t>(wlen));
     } else if (a_ieq(key, klen, "module_sha256")) {
         set_module_pins_w(out, wval, static_cast<size_t>(wlen));
+    } else if (a_ieq(key, klen, "module_signers")) {
+        set_module_signers_w(out, wval, static_cast<size_t>(wlen));
+    } else if (a_ieq(key, klen, "module_require_signed")) {
+        bool b = false;
+        if (parse_bool_str(wval, static_cast<size_t>(wlen), b)) out.module_require_signed = b;
     } else if (a_ieq(key, klen, "hwid_seed")) {
         apply_seed_w(out, wval, static_cast<size_t>(wlen));
     }
@@ -332,6 +349,13 @@ BOOL CALLBACK init_once_cb(PINIT_ONCE, PVOID, PVOID*) {
     if (reg_str(L"ModuleSha256", rbuf, 1024, rlen)) {
         set_module_pins_w(v, rbuf, rlen);
     }
+    if (reg_str(L"ModuleSigners", rbuf, 1024, rlen)) {
+        set_module_signers_w(v, rbuf, rlen);
+    }
+    {
+        bool req = false;
+        if (reg_bool(L"ModuleRequireSigned", req)) v.module_require_signed = req;
+    }
 
     wchar_t ebuf[1024]{};
     size_t elen = 0;
@@ -340,6 +364,13 @@ BOOL CALLBACK init_once_cb(PINIT_ONCE, PVOID, PVOID*) {
     }
     if (env_str(L"EMU_MODULE_SHA256", ebuf, 1024, elen)) {
         set_module_pins_w(v, ebuf, elen);
+    }
+    if (env_str(L"EMU_MODULE_SIGNERS", ebuf, 1024, elen)) {
+        set_module_signers_w(v, ebuf, elen);
+    }
+    {
+        bool req = false;
+        if (env_bool(L"EMU_MODULE_REQUIRE_SIGNED", req)) v.module_require_signed = req;
     }
     if (env_str(L"EMU_HWID_SEED", ebuf, 260, elen)) {
         apply_seed_w(v, ebuf, elen);
@@ -369,6 +400,8 @@ BOOL CALLBACK init_once_cb(PINIT_ONCE, PVOID, PVOID*) {
 
     std::memcpy(g_module_dll, v.module_dll, sizeof(g_module_dll));
     std::memcpy(g_module_pins, v.module_sha256, sizeof(g_module_pins));
+    std::memcpy(g_module_signers, v.module_signers, sizeof(g_module_signers));
+    g_module_require_signed.store(v.module_require_signed, std::memory_order_release);
     g_has_seed.store(v.has_hwid_seed, std::memory_order_release);
     g_hwid_seed.store(v.hwid_seed, std::memory_order_release);
     g_ini_loaded.store(v.ini_loaded, std::memory_order_release);
@@ -390,6 +423,8 @@ void init_defaults(ConfigValues& out) {
     std::memset(out.module_dll, 0, sizeof(out.module_dll));
     std::memcpy(out.module_dll, MODULE_DLL, sizeof(MODULE_DLL));
     std::memset(out.module_sha256, 0, sizeof(out.module_sha256));
+    std::memset(out.module_signers, 0, sizeof(out.module_signers));
+    out.module_require_signed = false;
 }
 
 bool parse_bool_str(const wchar_t* buf, size_t len, bool& out) {
@@ -543,6 +578,12 @@ const wchar_t* module_dll() {
 }
 const wchar_t* module_pins() {
     return g_module_pins;
+}
+const wchar_t* module_signers() {
+    return g_module_signers;
+}
+bool module_require_signed() {
+    return g_module_require_signed.load(std::memory_order_acquire);
 }
 const wchar_t* self_dll_name() {
     return g_self_dll_name;

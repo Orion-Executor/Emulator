@@ -1186,6 +1186,45 @@ void test_module_trust() {
     CHECK(VirtualProtect(mem + 0x1000, 0x1000, old, &old));
     CHECK(module_trust::module_permissions_clean(reinterpret_cast<uintptr_t>(mem), 0x3000));
     VirtualFree(mem, 0, MEM_RELEASE);
+
+    // Authenticode verification: system ntdll is validly signed, our test
+    // binary is unsigned, and a tampered signed copy is rejected.
+    wchar_t sys[MAX_PATH]{};
+    const UINT sys_n = GetSystemDirectoryW(sys, MAX_PATH);
+    CHECK(sys_n > 0 && sys_n < MAX_PATH);
+    wchar_t ntdll_path[MAX_PATH]{};
+    _snwprintf_s(ntdll_path, MAX_PATH, _TRUNCATE, L"%s\\ntdll.dll", sys);
+    uint8_t signer[32]{};
+    CHECK(module_trust::verify_signature(ntdll_path, signer) == module_trust::SignatureStatus::Valid);
+    bool nonzero = false;
+    for (uint8_t b : signer) nonzero |= (b != 0);
+    CHECK(nonzero);
+
+    wchar_t self_path[MAX_PATH]{};
+    const DWORD self_n = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+    CHECK(self_n > 0 && self_n < MAX_PATH);
+    CHECK(module_trust::verify_signature(self_path, signer) == module_trust::SignatureStatus::Unsigned);
+
+    wchar_t tmp_dir[MAX_PATH]{};
+    const DWORD tmp_n = GetTempPathW(MAX_PATH, tmp_dir);
+    CHECK(tmp_n > 0 && tmp_n < MAX_PATH);
+    wchar_t tampered[MAX_PATH]{};
+    _snwprintf_s(tampered, MAX_PATH, _TRUNCATE, L"%semu_sig_tamper_%lu.dll", tmp_dir,
+                 static_cast<unsigned long>(GetCurrentProcessId()));
+    CHECK(CopyFileW(ntdll_path, tampered, FALSE));
+    HANDLE tf = CreateFileW(tampered, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(tf != INVALID_HANDLE_VALUE);
+    uint8_t old_byte = 0;
+    DWORD got = 0, wrote = 0;
+    CHECK(SetFilePointer(tf, 0x100, nullptr, FILE_BEGIN) == 0x100 && ReadFile(tf, &old_byte, 1, &got, nullptr) &&
+          got == 1);
+    old_byte ^= 0xFF;
+    CHECK(SetFilePointer(tf, 0x100, nullptr, FILE_BEGIN) == 0x100 && WriteFile(tf, &old_byte, 1, &wrote, nullptr) &&
+          wrote == 1);
+    CloseHandle(tf);
+    CHECK(module_trust::verify_signature(tampered, signer) == module_trust::SignatureStatus::Invalid);
+    DeleteFileW(tampered);
     ++g_pass;
 }
 

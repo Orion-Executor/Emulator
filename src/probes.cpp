@@ -2790,10 +2790,9 @@ BOOL WINAPI sym_from_addr(HANDLE process, DWORD64 addr, PDWORD64 disp, PVOID sym
     }
     auto fn = reinterpret_cast<SymFromAddrFn>(g_sym_addr.load(std::memory_order_acquire));
     if (!fn) return FALSE;
-    return reinterpret_cast<BOOL>(spoof::call4(reinterpret_cast<void*>(fn),
-                                               reinterpret_cast<uint64_t>(process), addr,
-                                               reinterpret_cast<uint64_t>(disp),
-                                               reinterpret_cast<uint64_t>(symbol)));
+    return static_cast<BOOL>(reinterpret_cast<intptr_t>(spoof::call4(
+        reinterpret_cast<void*>(fn), reinterpret_cast<uint64_t>(process), addr,
+        reinterpret_cast<uint64_t>(disp), reinterpret_cast<uint64_t>(symbol))));
 }
 
 PVOID WINAPI sym_func_tbl(HANDLE process, DWORD64 addr) {

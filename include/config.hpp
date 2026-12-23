@@ -36,6 +36,8 @@ struct ConfigValues {
     uint32_t hwid_seed = 0;
     wchar_t module_dll[1024]{};
     wchar_t module_sha256[1024]{};
+    wchar_t module_signers[1024]{};
+    bool module_require_signed = false;
     bool ini_loaded = false;
 };
 
@@ -58,6 +60,8 @@ bool iat_clean();
 bool win_crash_dialog();
 const wchar_t* module_dll();
 const wchar_t* module_pins();
+const wchar_t* module_signers();
+bool module_require_signed();
 const wchar_t* self_dll_name();
 bool has_hwid_seed();
 uint32_t hwid_seed();

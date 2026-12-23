@@ -12,6 +12,10 @@
 #include <memory>
 #include <vector>
 
+#include <wincrypt.h>
+#include <wintrust.h>
+#include <cstdio>
+
 namespace module_trust {
 
 namespace {
@@ -193,6 +197,71 @@ bool parse_pins(const wchar_t* text, size_t len, uint8_t (*out)[32], size_t cap,
     return true;
 }
 
+namespace {
+
+constexpr GUID kVerifyV2 = {0x00aac56b,
+                            0xcd44,
+                            0x11d0,
+                            {0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee}};
+
+bool query_signer_thumbprint(const wchar_t* path, uint8_t out[32]) {
+    DWORD encoding = 0, content = 0, format = 0;
+    HCERTSTORE store = nullptr;
+    HCRYPTMSG msg = nullptr;
+    if (!CryptQueryObject(CERT_QUERY_OBJECT_FILE, path, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                          CERT_QUERY_FORMAT_FLAG_BINARY, 0, &encoding, &content, &format, &store, &msg, nullptr)) {
+        return false;
+    }
+    bool ok = false;
+    DWORD size = 0;
+    if (CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, nullptr, &size) && size >= sizeof(CMSG_SIGNER_INFO)) {
+        std::vector<uint8_t> buf(size);
+        if (CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, buf.data(), &size)) {
+            const auto* si = reinterpret_cast<const CMSG_SIGNER_INFO*>(buf.data());
+            CERT_INFO ci{};
+            ci.Issuer = si->Issuer;
+            ci.SerialNumber = si->SerialNumber;
+            PCCERT_CONTEXT cert = CertFindCertificateInStore(
+                store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_SUBJECT_CERT, &ci, nullptr);
+            if (cert) {
+                DWORD hash_len = 32;
+                ok = CertGetCertificateContextProperty(cert, CERT_SHA256_HASH_PROP_ID, out, &hash_len) && hash_len == 32;
+                CertFreeCertificateContext(cert);
+            }
+        }
+    }
+    if (msg) CryptMsgClose(msg);
+    if (store) CertCloseStore(store, 0);
+    return ok;
+}
+
+} // namespace
+
+SignatureStatus verify_signature(const wchar_t* path, uint8_t signer[32]) {
+    if (signer) std::memset(signer, 0, 32);
+    if (!path || !path[0]) return SignatureStatus::Invalid;
+    WINTRUST_FILE_INFO fi{};
+    fi.cbStruct = sizeof(fi);
+    fi.pcwszFilePath = path;
+    WINTRUST_DATA wd{};
+    wd.cbStruct = sizeof(wd);
+    wd.dwUIChoice = WTD_UI_NONE;
+    wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.pFile = &fi;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    LONG status = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), const_cast<GUID*>(&kVerifyV2), &wd);
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), const_cast<GUID*>(&kVerifyV2), &wd);
+    if (status == 0) {
+        if (signer) query_signer_thumbprint(path, signer);
+        return SignatureStatus::Valid;
+    }
+    if (status == static_cast<LONG>(TRUST_E_NOSIGNATURE)) return SignatureStatus::Unsigned;
+    return SignatureStatus::Invalid;
+}
+
 bool try_claim(uint32_t count) {
     if (count == 0) return true;
     for (;;) {
@@ -218,34 +287,83 @@ void reset() {
 bool allowed(const wchar_t* path) {
     if (!path) return false;
     const wchar_t* text = config::module_pins();
-    size_t len = text ? wcslen(text) : 0;
-    if (len == 0) {
-        detlog::trace("module unpinned: load allowed");
-        return true;
-    }
+    const size_t len = text ? wcslen(text) : 0;
+    const wchar_t* signer_text = config::module_signers();
+    const size_t signer_len = signer_text ? wcslen(signer_text) : 0;
+    const bool require_signed = config::module_require_signed();
 
-    uint8_t pins[MAX_SLOTS][32]{};
-    size_t count = 0;
-    if (!parse_pins(text, len, pins, MAX_SLOTS, count) || count == 0) {
-        detlog::fatal("module pin list invalid");
-        return false;
-    }
-
-    uint8_t digest[32]{};
     uint64_t size = 0;
-    if (!crypto::sha256_file(path, digest, &size) || size == 0) {
-        detlog::fatal("module pin hash failed");
-        return false;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (std::memcmp(digest, pins[i], 32) == 0) {
-            detlog::trace("module pin matched");
-            return true;
+    uint8_t digest[32]{};
+    if (len != 0) {
+        if (!crypto::sha256_file(path, digest, &size) || size == 0) {
+            detlog::fatal("module pin hash failed");
+            return false;
         }
     }
-    detlog::det(detlog::DetSource::Emulator, detlog::DetKind::SelfSeen, detlog::DetVerdict::Confirmed, 0, 0, size, 0, 0);
-    detlog::fatal("module pin mismatch");
-    return false;
+
+    uint8_t signer[32]{};
+    const SignatureStatus sig = verify_signature(path, signer);
+    if (sig == SignatureStatus::Invalid) {
+        detlog::det(detlog::DetSource::Emulator, detlog::DetKind::SelfSeen, detlog::DetVerdict::Confirmed, 0, 0,
+                    static_cast<uint64_t>(sig), 0, 0);
+        detlog::fatal("module signature invalid");
+        return false;
+    }
+
+    if (len != 0) {
+        uint8_t pins[MAX_SLOTS][32]{};
+        size_t count = 0;
+        if (!parse_pins(text, len, pins, MAX_SLOTS, count) || count == 0) {
+            detlog::fatal("module pin list invalid");
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (std::memcmp(digest, pins[i], 32) == 0) {
+                detlog::trace(sig == SignatureStatus::Valid ? "module pin matched, signature valid"
+                                                            : "module pin matched");
+                return true;
+            }
+        }
+        detlog::det(detlog::DetSource::Emulator, detlog::DetKind::SelfSeen, detlog::DetVerdict::Confirmed, 0, 0,
+                    size, 0, 0);
+        detlog::fatal("module pin mismatch");
+        return false;
+    }
+
+    if (signer_len != 0) {
+        uint8_t signers[MAX_SLOTS][32]{};
+        size_t count = 0;
+        if (!parse_pins(signer_text, signer_len, signers, MAX_SLOTS, count) || count == 0) {
+            detlog::fatal("module signer pin list invalid");
+            return false;
+        }
+        if (sig != SignatureStatus::Valid) {
+            detlog::det(detlog::DetSource::Emulator, detlog::DetKind::SelfSeen, detlog::DetVerdict::Confirmed, 0, 0,
+                        static_cast<uint64_t>(sig), 0, 0);
+            detlog::fatal("module signer pin requires valid signature");
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (std::memcmp(signer, signers[i], 32) == 0) {
+                detlog::trace("module signer matched");
+                return true;
+            }
+        }
+        detlog::det(detlog::DetSource::Emulator, detlog::DetKind::SelfSeen, detlog::DetVerdict::Confirmed, 0, 0,
+                    static_cast<uint64_t>(sig), 0, 0);
+        detlog::fatal("module signer mismatch");
+        return false;
+    }
+
+    if (require_signed && sig != SignatureStatus::Valid) {
+        detlog::det(detlog::DetSource::Emulator, detlog::DetKind::SelfSeen, detlog::DetVerdict::Confirmed, 0, 0,
+                    static_cast<uint64_t>(sig), 0, 0);
+        detlog::fatal("module unsigned or untrusted");
+        return false;
+    }
+    detlog::trace(sig == SignatureStatus::Valid ? "module unpinned but signature valid; load allowed"
+                                                : "module unpinned: load allowed");
+    return true;
 }
 
 void watch(void* module, const wchar_t* path) {

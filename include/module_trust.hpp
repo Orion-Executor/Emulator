@@ -12,8 +12,19 @@ bool try_claim(uint32_t count);
 uint32_t claimed();
 void reset();
 
+// Checks the file's Authenticode signature and, when valid, returns the
+// SHA-256 thumbprint of the leaf signing certificate in signer[32].
+enum class SignatureStatus : uint32_t {
+    Invalid = 0,
+    Unsigned = 1,
+    Valid = 2,
+    Unavailable = 3,
+};
+SignatureStatus verify_signature(const wchar_t* path, uint8_t signer[32]);
+
 // Hashes the file and compares it with the configured pin list. With no pins
-// configured the load is allowed and reported as unpinned.
+// configured the load is allowed and reported as unpinned, unless
+// module_require_signed or signer pins demand a valid signature.
 bool allowed(const wchar_t* path);
 
 // Starts a bounded watcher for one loaded module. Repeated calls are safe.

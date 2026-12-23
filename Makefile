@@ -9,7 +9,7 @@ DLL = $(OUT_DIR)\RobloxPlayerBeta.dll
 TEST_EXE = $(OUT_DIR)\emulator_tests.exe
 
 CXXFLAGS = /nologo /std:c++20 /O2 /MT /EHsc /W4 /WX- /Oy- /D_CRT_SECURE_NO_WARNINGS /Iinclude /Fo"$(OBJ_DIR)\\"
-LIBS = kernel32.lib user32.lib advapi32.lib bcrypt.lib iphlpapi.lib ws2_32.lib
+LIBS = kernel32.lib user32.lib advapi32.lib bcrypt.lib crypt32.lib wintrust.lib iphlpapi.lib ws2_32.lib
 
 HEADERS = \
 	include\zstd.hpp \
