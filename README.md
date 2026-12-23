@@ -308,7 +308,9 @@ With `stealth = true`, diagnostics stay in memory:
 
 - Validates and wipes PE headers, PEB module entries and loader metadata for hidden images.
 - Module hiding does not rely on rewriting the loader's module list; loader and query wrappers hide the hidden images and threads.
-- Preserves the stock `DR0`/`DR7` watchpoint and clears only foreign `DR1-DR3` and `DR6`, keeping reported and actual debug-register state coherent.
+- Preserves the stock `DR0`/`DR7` watchpoint and clears only foreign `DR1-DR3` and `DR6`, keeping reported and actual debug-register state coherent. Armed threads are verified in rotating batches and cleared watchpoints are re-applied.
+- Registers an `LdrDllNotification` callback so DLLs loaded past the wrapper hooks are observed; hidden-name loads are queued and re-hidden by the watchdog. TLS callbacks are validated against executable section bounds before being invoked.
+- The watchdog walks the three PEB loader lists and re-hides any hidden module that got re-linked, exposing check/relink counters through telemetry.
 - Hides helper threads, stacks and section metadata from introspection. All helper threads (module watcher, LOD loader, service reporter, violation watchdog and console UI) register their TIDs as hidden; hidden region capacity is 32 and hidden TID capacity is 24.
 - Hidden module names cannot be reloaded through `LoadLibrary(Ex)A/W` or `LdrLoadDll`.
 - While stealth is active, the unhandled-exception filter is not registered because its callback would point into the hidden module.
@@ -322,7 +324,7 @@ With `stealth = true`, diagnostics stay in memory:
 - Page-protection changes use `PAGE_READWRITE` for non-executable pages and a transient `PAGE_EXECUTE_READWRITE` window for executable pages, restoring the original protection immediately; no page is left RWX.
 - Installed ntdll patches and cave thunks are recorded as integrity records. The violation watchdog verifies them on a 1 s boosted / 5 s normal cadence, repairs drifted bytes in place, and logs `response: integrity mismatch=... repaired=... monitored=...`. Patch installs use a verified multi-op transaction that rolls back every applied op if planning or any write fails, with a boot selftest.
 - Native wrapper forwards use ntdll `add rsp,0x20/0x28; ret` and `pop rsp; ret` gadgets to build a synthetic return-address frame, keeping intermediate callee return addresses out of the hidden module on the stack.
-- Non-observed detections feed a lock-free adaptive response queue that raises watchdog cadence for 15 s; runtime telemetry exposes trigger counts, integrity checks/repairs, raw-syscall counters and recent events through the v2 `Api` table.
+- Non-observed detections feed a lock-free adaptive response queue that raises watchdog cadence for 15 s; runtime telemetry exposes trigger counts, integrity checks/repairs, raw-syscall counters, module-trust counters, DR/PEB/LDR counters and recent events through the v2 `Api` table (telemetry schema 5).
 - `syscall` instructions assembled or generated at runtime, non-canonical stubs, and raw syscalls issued outside the host image remain outside user-mode interception reach.
 
 ### Introspection Surface
@@ -482,7 +484,8 @@ Snapshots include the `ScriptContext`, both raw Luau flag words, combined guard 
 | `build` | Target client build info. |
 | `module_status` | Current module loading status. |
 | `telemetry` | Snapshot of detection stats, adaptive-response counters, integrity health, raw-syscall counters and uptime. |
-| `recent_events` | Copy up to 32 recent detection events (`TelemetryEvent`), oldest first, from a lock-free ring kept even in stealth. |
+| `recent_events` | Copy up to 64 recent detection events (`TelemetryEvent`), oldest first, from a lock-free ring kept even in stealth. |
+| `recent_events_filter` | Same ring filtered by a source bitmask (`0` = any) and exact event kind (`0xFFFFFFFF` = any). |
 
 The ABI is layout-stable and compiled independently on both sides. Keep `include/emu_api.hpp` and `module/src/core/emulator/emu_api.hpp` in sync when changing it.
 
@@ -532,9 +535,9 @@ Builds and runs `build/emulator_tests.exe`. The unit suite covers:
 - Init scan behavior.
 - zstd payload decoding, including malformed frames, truncation and output-size limits.
 - Crypto helpers.
-- Module trust boundaries, memory hashing/permission checks, and Authenticode verification (valid system signer, unsigned binary, tampered signed copy).
-- Robustness and P2/P3 hardening: malformed PE boot, invalid payload, multi-candidate resolver scoring and backup signatures, ntdll compact/full patch planning, `.text` cave validation, synthetic RX-page raw-syscall surveillance with indirect/reordered/gadget stubs, adaptive response + integrity transaction rollback, ntdll-gadget stack spoofing, and telemetry ABI queries.
-- Latest native suite result: **21 passed, 0 failed**.
+- Module trust boundaries, memory hashing/permission checks, Authenticode verification (valid system signer, unsigned binary, tampered signed copy), and module policy decisions (unpinned, require-signed, signer pins, file-hash pins) with counter checks.
+- Robustness and P2/P3/P4 hardening: malformed PE boot, invalid payload, multi-candidate resolver scoring and backup signatures, ntdll compact/full patch planning, `.text` cave validation, synthetic RX-page raw-syscall surveillance with indirect/reordered/gadget stubs, adaptive response + integrity transaction rollback, ntdll-gadget stack spoofing, telemetry ABI/filtered queries, TLS callback bounds validation, loader notification registration, DR watchpoint arm/clear/re-arm checks, and PEB loader-list audit.
+- Latest native suite result: **24 passed, 0 failed**.
 
 ### Profile and Artifact Validation
 

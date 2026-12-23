@@ -6,6 +6,29 @@ All notable changes for **2026-12-22** and **2026-12-23** are documented here.
 
 Baseline client: `0.751.0.7511602` (`version-c1f9d027352b4852`).
 
+### Defense-in-Depth Hardening P4 (2026-12-23)
+
+- **Module trust counters and policy tests**: `module_trust::stats()` tracks
+  checks, allow/deny decisions, signed/unsigned/invalid files, and pin/signer
+  matches; `config::set_module_policy` gives tests a live policy override.
+  Telemetry schema 5 exposes the trust counters, and new tests cover
+  unpinned, require-signed, signer-pin and file-hash-pin decisions.
+- **TLS callback and loader-notification hardening**: TLS callback RVAs are
+  validated against executable section bounds before invocation and counters
+  are exposed; `LdrRegisterDllNotification` observes every DLL load, queues
+  hidden-name loads for the watchdog, and logs/stats load/unload/matched/hidden
+  counts.
+- **DR watchpoint repair**: armed threads are verified in rotating batches of
+  eight; `DR0`/`DR7` cleared on a live thread are detected and re-applied with
+  cleared/repaired/armed/verified counters.
+- **PEB/LDR coherence audit**: the watchdog walks all three PEB loader lists,
+  re-hides hidden modules that got re-linked, and exposes check/relink
+  counters.
+- **Telemetry ring v2**: recent-event ring expanded to 64 entries and
+  `Api::recent_events_filter` added for source-bitmask + event-kind filtered
+  queries. Native suite reached **24 passed, 0 failed**; validate/smoke stayed
+  11/11 and 8/8.
+
 ### Defense-in-Depth Hardening P3 (2026-12-23)
 
 - **Adaptive response engine**: `detlog::det` feeds non-observed detections
