@@ -4154,6 +4154,18 @@ std::atomic<uint32_t> g_ldr_dropped{0};
 std::atomic<void*> g_ldr_cookie{nullptr};
 std::atomic<int> g_ldr_once{0};
 
+bool configured_module_name_w(const wchar_t* name) {
+    size_t qlen = 0;
+    const wchar_t* q = base_name_w(name, qlen);
+    if (!q || qlen == 0) return false;
+    for (const auto& item : config::parse_module_list(config::module_dll())) {
+        size_t mlen = 0;
+        const wchar_t* mb = base_name_w(item.c_str(), mlen);
+        if (mb && mlen != 0 && match_base_w(q, qlen, mb, mlen)) return true;
+    }
+    return false;
+}
+
 void CALLBACK ldr_notify_cb(ULONG reason, const LdrNotifyData* data, PVOID) {
     if (!data) return;
     const bool loaded = reason == LDR_NOTIFY_LOADED;
@@ -4226,6 +4238,10 @@ void service_ldr_notify() {
         g_ldr_head.store(++head, std::memory_order_release);
         if (!slot.matched || slot.base == 0) continue;
         if (slot.path[0] != L'\0') state::add_hidden_name(slot.path);
+        // The loader thread for a configured payload calls attach() before it
+        // hides the image. Hiding here first would wipe the PE header while
+        // GetProcAddress(attach) is still pending and drop the module API.
+        if (configured_module_name_w(slot.path)) continue;
         if (!state::is_hidden_base(slot.base)) {
             init::hide_module(reinterpret_cast<HMODULE>(slot.base));
             g_ldr_hidden.fetch_add(1, std::memory_order_relaxed);
