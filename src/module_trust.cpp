@@ -286,10 +286,6 @@ SignatureStatus verify_signature(const wchar_t* path, uint8_t signer[32]) {
         if (signer) query_signer_thumbprint(path, signer);
         return SignatureStatus::Valid;
     }
-    {
-        const bool emb = has_embedded_signature(path);
-        fwprintf(stderr, L"[trustdiag] status=0x%08lX embedded=%d path=%ls\n", static_cast<unsigned long>(status), emb ? 1 : 0, path);
-    }
     if (status == static_cast<LONG>(TRUST_E_NOSIGNATURE) && !has_embedded_signature(path)) {
         g_trust.unsigned_files.fetch_add(1, std::memory_order_relaxed);
         return SignatureStatus::Unsigned;

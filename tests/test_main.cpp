@@ -1219,11 +1219,15 @@ void test_module_trust() {
     CHECK(tf != INVALID_HANDLE_VALUE);
     uint8_t old_byte = 0;
     DWORD got = 0, wrote = 0;
-    CHECK(SetFilePointer(tf, 0x100, nullptr, FILE_BEGIN) == 0x100 && ReadFile(tf, &old_byte, 1, &got, nullptr) &&
-          got == 1);
+    // 0x100 lands on the PE security directory on some ntdll builds, where a
+    // byte flip breaks signature discovery (reported as unsigned) instead of
+    // the image digest. 0x1000 is inside the first section on every layout.
+    constexpr DWORD kTamperOffset = 0x1000;
+    CHECK(SetFilePointer(tf, kTamperOffset, nullptr, FILE_BEGIN) == kTamperOffset &&
+          ReadFile(tf, &old_byte, 1, &got, nullptr) && got == 1);
     old_byte ^= 0xFF;
-    CHECK(SetFilePointer(tf, 0x100, nullptr, FILE_BEGIN) == 0x100 && WriteFile(tf, &old_byte, 1, &wrote, nullptr) &&
-          wrote == 1);
+    CHECK(SetFilePointer(tf, kTamperOffset, nullptr, FILE_BEGIN) == kTamperOffset &&
+          WriteFile(tf, &old_byte, 1, &wrote, nullptr) && wrote == 1);
     CloseHandle(tf);
     CHECK(module_trust::verify_signature(tampered, signer) == module_trust::SignatureStatus::Invalid);
     DeleteFileW(tampered);
