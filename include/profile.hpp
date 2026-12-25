@@ -10,7 +10,7 @@ inline constexpr const char* CLIENT_VERSION = "52ce6b53b208434f";
 inline constexpr const char* CLIENT_BUILD = "0.751.0.7511605";
 inline constexpr const char* SOURCE_SHA256 = "18e6bc66e32354579b581714f880dde60b5096744c96a948143fb32404064491";
 inline constexpr const char* TRAP_PAYLOAD_SHA256 = "18e6bc66e32354579b581714f880dde60b5096744c96a948143fb32404064491";
-inline constexpr const char* PAYLOAD_RESTORE_SHA256 = "0024eea2cd393a142062d403d18d852c8c9e9b9902ff6716a539020f76d47e6f";
+inline constexpr const char* PAYLOAD_RESTORE_SHA256 = "89d3698a386beac9b9db4d494665aa543392c25712593171d3e72fea667ef194";
 inline constexpr const char* PAYLOAD_ARCHIVE = "payload.zst";
 
 inline constexpr bool PROTECTED_SERVICES_VERIFIED = false;
