@@ -689,17 +689,6 @@ Do not disable system-wide CFG, Defender or other mitigations as a workaround; o
 
 ## Contributors and Credits
 
-### GitHub Contributors
-
-The list below matches the GitHub contributors graph for [`Orion-Executor/Emulator`](https://github.com/Orion-Executor/Emulator/graphs/contributors).
-
-| Contributor | Contributions |
-| --- | ---: |
-| [llevel](https://github.com/llevel) | 109 |
-| [Liveplayer19](https://github.com/Liveplayer19) | 8 |
-| [nildadevalt](https://github.com/nildadevalt) | 5 |
-| [atilla245](https://github.com/atilla245) | 3 |
-
 ### Technical Credits
 
 - **Nil (`nildadev`)** and **angek (`angek0870`)** — original emulator development and credits.

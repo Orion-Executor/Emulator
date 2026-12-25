@@ -247,6 +247,21 @@ bool query_signer_thumbprint(const wchar_t* path, uint8_t out[32]) {
     return ok;
 }
 
+// A file can carry a PKCS#7 blob whose digest no longer matches the image
+// (tampered bytes) and Windows still reports TRUST_E_NOSIGNATURE for it on
+// some builds. Presence of the blob is what separates tampered from unsigned.
+bool has_embedded_signature(const wchar_t* path) {
+    DWORD encoding = 0, content = 0, format = 0;
+    HCERTSTORE store = nullptr;
+    HCRYPTMSG msg = nullptr;
+    const BOOL ok = CryptQueryObject(CERT_QUERY_OBJECT_FILE, path, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                                     CERT_QUERY_FORMAT_FLAG_BINARY, 0, &encoding, &content, &format, &store, &msg,
+                                     nullptr);
+    if (msg) CryptMsgClose(msg);
+    if (store) CertCloseStore(store, 0);
+    return ok && (content & CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED) != 0;
+}
+
 } // namespace
 
 SignatureStatus verify_signature(const wchar_t* path, uint8_t signer[32]) {
@@ -271,7 +286,7 @@ SignatureStatus verify_signature(const wchar_t* path, uint8_t signer[32]) {
         if (signer) query_signer_thumbprint(path, signer);
         return SignatureStatus::Valid;
     }
-    if (status == static_cast<LONG>(TRUST_E_NOSIGNATURE)) {
+    if (status == static_cast<LONG>(TRUST_E_NOSIGNATURE) && !has_embedded_signature(path)) {
         g_trust.unsigned_files.fetch_add(1, std::memory_order_relaxed);
         return SignatureStatus::Unsigned;
     }
