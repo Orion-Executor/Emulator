@@ -1,6 +1,7 @@
 #include "hooks.hpp"
 #include "config.hpp"
 #include "image.hpp"
+#include "probes.hpp"
 #include "profile.hpp"
 #include "resolver.hpp"
 #include "state.hpp"
@@ -95,6 +96,7 @@ bool hook_apply(HookSlot& slot, uint8_t* at, const uint8_t sig[16], const void* 
     std::memcpy(slot.new_bytes, slot.old_bytes, 16);
     jmp_a(slot.new_bytes, detour);
     if (cas128(slot.at, slot.old_bytes, slot.new_bytes)) {
+        probes::register_emu_patch(slot.at, slot.new_bytes, 16);
         return true;
     }
     slot.at = nullptr;
@@ -103,6 +105,7 @@ bool hook_apply(HookSlot& slot, uint8_t* at, const uint8_t sig[16], const void* 
 
 void hook_drop(HookSlot& slot) {
     if (!slot.at) return;
+    probes::unregister_emu_patch(slot.at);
     cas128(slot.at, slot.new_bytes, slot.old_bytes);
     slot.at = nullptr;
 }
@@ -134,6 +137,7 @@ bool tramp_make(uint8_t* at, size_t prologue, std::atomic<void*>& out) {
 
 void tramp_free(std::atomic<void*>& out) {
     void* mem = out.exchange(nullptr, std::memory_order_acq_rel);
+    if (mem) probes::unregister_emu_patch(mem);
     bool in_pad = g_id_tramp_in_pad.exchange(false, std::memory_order_acq_rel);
     if (mem && !in_pad) VirtualFree(mem, 0, MEM_RELEASE);
 }
@@ -235,6 +239,7 @@ bool hook_in(uint8_t* base) {
     }
     state::set_id_tramp(reinterpret_cast<uintptr_t>(tramp_ptr),
                         g_id_tramp_in_pad.load(std::memory_order_acquire) ? 0x30 : 0x1000);
+    probes::register_emu_patch(tramp_ptr, tramp_ptr, ID_PROLOGUE + 14);
     return true;
 }
 

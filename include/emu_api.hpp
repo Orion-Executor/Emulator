@@ -91,6 +91,7 @@ struct Telemetry
     uint32_t nt_thunk_bad;
 
     // Bit 0: response boost active. Bit 1: ntdll patches intact.
+    // Bit 2: emulator hook/patch records intact.
     uint32_t health_flags;
 
     uint32_t mod_trust_checks;

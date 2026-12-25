@@ -122,7 +122,9 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
     t.nt_mismatches = nt.mismatches;
     t.nt_thunk_bad = nt.thunk_bad;
 
-    t.health_flags = (response::boost_active() ? 1u : 0u) | (nt.mismatches == 0 ? 2u : 0u);
+    const probes::EmuIntegrityStats emu = probes::verify_emu_integrity(false);
+    t.health_flags = (response::boost_active() ? 1u : 0u) | (nt.mismatches == 0 ? 2u : 0u) |
+                     (emu.mismatches == 0 ? 4u : 0u);
 
     const module_trust::Stats trust = module_trust::stats();
     t.mod_trust_checks = trust.checks;

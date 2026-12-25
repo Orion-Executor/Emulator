@@ -643,6 +643,7 @@ bool init() {
             if (!util::poke(base + L.mux_rva, reinterpret_cast<const uint8_t*>(&tok), sizeof(tok))) {
                 return fail("FAIL mux", 0xE011);
             }
+            probes::register_emu_patch(base + L.mux_rva, &tok, sizeof(tok));
             detlog::trace("ok mux");
         }
     }
@@ -715,6 +716,8 @@ bool prep() {
     if (raw_stubs != 0) detlog::trace_fmt("raw syscall stubs=%llu", static_cast<unsigned long long>(raw_stubs));
     probes::reset_raw_syscall_surveillance();
     probes::scan_raw_syscall_surveillance();
+    const probes::EmuIntegrityStats emu_integrity = probes::verify_emu_integrity(false);
+    detlog::trace_fmt("emu integrity monitored=%u mismatches=%u", emu_integrity.monitored, emu_integrity.mismatches);
     detlog::trace(probes::nt_selftest(base) ? "nt ok" : "nt fail");
     detlog::trace(hwid::selftest(base) ? "hwid ioctl ok" : "hwid ioctl fail");
 

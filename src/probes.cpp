@@ -384,6 +384,21 @@ NtPatchRecord g_nt_records[32]{};
 std::atomic<size_t> g_nt_record_count{0};
 std::mutex g_nt_record_mu;
 
+// Emulator-owned patches: payload code edits, hooked IAT slot values, hook
+// trampolines and raw-syscall relays. Sized to sit alongside the guarded IAT
+// slots (~200 hooked imports across a live image) without touching the heap.
+constexpr size_t EMU_PATCH_CAP = 1024;
+constexpr size_t EMU_PATCH_MAX = 32;
+struct EmuPatchRecord {
+    uint8_t* addr = nullptr;
+    uint8_t expect[EMU_PATCH_MAX]{};
+    uint8_t len = 0;
+    bool active = false;
+};
+EmuPatchRecord g_emu_records[EMU_PATCH_CAP]{};
+std::atomic<size_t> g_emu_record_count{0};
+std::mutex g_emu_record_mu;
+
 constexpr uint32_t RAW_STUB_INVALID = 0xFFFFFFFFu;
 
 uint32_t raw_stub_ssn_impl(const uint8_t* p, size_t len) {
@@ -3216,6 +3231,72 @@ IntegrityStats verify_nt_integrity(bool repair) {
     return st;
 }
 
+bool register_emu_patch(const void* addr, const void* expected, size_t len) {
+    if (!addr || !expected || len == 0 || len > EMU_PATCH_MAX) return false;
+    auto* at = static_cast<uint8_t*>(const_cast<void*>(addr));
+    const auto* want = static_cast<const uint8_t*>(expected);
+    std::lock_guard<std::mutex> lock(g_emu_record_mu);
+    const size_t count = std::min<size_t>(g_emu_record_count.load(std::memory_order_acquire), EMU_PATCH_CAP);
+    for (size_t i = 0; i < count; ++i) {
+        if (g_emu_records[i].addr == at) {
+            std::memcpy(g_emu_records[i].expect, want, len);
+            g_emu_records[i].len = static_cast<uint8_t>(len);
+            g_emu_records[i].active = true;
+            return true;
+        }
+    }
+    if (count >= EMU_PATCH_CAP) return false;
+    EmuPatchRecord& rec = g_emu_records[count];
+    rec.addr = at;
+    std::memcpy(rec.expect, want, len);
+    rec.len = static_cast<uint8_t>(len);
+    rec.active = true;
+    g_emu_record_count.store(count + 1, std::memory_order_release);
+    return true;
+}
+
+void unregister_emu_patch(const void* addr) {
+    if (!addr) return;
+    auto* at = static_cast<uint8_t*>(const_cast<void*>(addr));
+    std::lock_guard<std::mutex> lock(g_emu_record_mu);
+    const size_t count = std::min<size_t>(g_emu_record_count.load(std::memory_order_acquire), EMU_PATCH_CAP);
+    for (size_t i = 0; i < count; ++i) {
+        if (g_emu_records[i].addr != at) continue;
+        if (i + 1 != count) g_emu_records[i] = g_emu_records[count - 1];
+        g_emu_records[count - 1] = {};
+        g_emu_record_count.store(count - 1, std::memory_order_release);
+        return;
+    }
+}
+
+void reset_emu_integrity() {
+    std::lock_guard<std::mutex> lock(g_emu_record_mu);
+    g_emu_record_count.store(0, std::memory_order_release);
+    for (auto& rec : g_emu_records) rec = {};
+}
+
+EmuIntegrityStats verify_emu_integrity(bool repair) {
+    EmuIntegrityStats st{};
+    std::lock_guard<std::mutex> lock(g_emu_record_mu);
+    const size_t count = std::min<size_t>(g_emu_record_count.load(std::memory_order_acquire), EMU_PATCH_CAP);
+    st.monitored = static_cast<uint32_t>(count);
+    for (size_t i = 0; i < count; ++i) {
+        EmuPatchRecord& rec = g_emu_records[i];
+        if (!rec.active || !rec.addr || rec.len == 0) continue;
+        if (std::memcmp(rec.addr, rec.expect, rec.len) == 0) continue;
+        ++st.mismatches;
+        if (!repair) continue;
+        DWORD old = 0;
+        if (!VirtualProtect(rec.addr, rec.len, PAGE_EXECUTE_READWRITE, &old)) continue;
+        std::memcpy(rec.addr, rec.expect, rec.len);
+        FlushInstructionCache(GetCurrentProcess(), rec.addr, rec.len);
+        DWORD dummy = 0;
+        VirtualProtect(rec.addr, rec.len, old, &dummy);
+        if (std::memcmp(rec.addr, rec.expect, rec.len) == 0) ++st.repaired;
+    }
+    return st;
+}
+
 size_t scan_raw_syscall_surveillance() {
     std::lock_guard<std::mutex> lock(g_raw_surv_mu);
     g_raw_scans.fetch_add(1, std::memory_order_relaxed);
@@ -3638,6 +3719,7 @@ size_t install_raw_syscall_guard(uint8_t* base) {
             DWORD dummy = 0;
             VirtualProtect(reinterpret_cast<void*>(page), 0x1000, old, &dummy);
             FlushInstructionCache(GetCurrentProcess(), stub, sizeof(patch));
+            register_emu_patch(stub, patch, sizeof(patch));
             ++patched;
             off += 9;
         }
@@ -3646,6 +3728,9 @@ size_t install_raw_syscall_guard(uint8_t* base) {
         for (size_t i = 0; i < ssn_count && i < NT_SSN_CAP; ++i) g_nt_ssn[i].relay = nullptr;
         if (relay_private) VirtualFree(relay, 0, MEM_RELEASE);
         return 0;
+    }
+    for (size_t i = 0; i < ssn_count && i < NT_SSN_CAP; ++i) {
+        if (g_nt_ssn[i].relay) register_emu_patch(g_nt_ssn[i].relay, g_nt_ssn[i].relay, 16);
     }
     // The private fallback page is hidden from virtual-memory queries; the
     // module-owned relay lives inside the image hidden by hide_module.

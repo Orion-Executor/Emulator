@@ -468,7 +468,9 @@ void test_raw_syscall_guard() {
     CHECK(patched == 1);
     CHECK(raw_stub[0] == 0xE9);
     CHECK(raw_stub[10] == 0xC3);
+    CHECK(probes::verify_emu_integrity(false).monitored >= 2);
     CHECK(probes::install_raw_syscall_guard(img) == 0);
+    probes::reset_emu_integrity();
     VirtualFree(img, 0, MEM_RELEASE);
     ++g_pass;
 }
@@ -1475,6 +1477,72 @@ void test_response_integrity() {
     ++g_pass;
 }
 
+void test_emu_integrity() {
+    probes::reset_emu_integrity();
+    response::reset();
+    probes::EmuIntegrityStats s0 = probes::verify_emu_integrity(false);
+    CHECK(s0.monitored == 0 && s0.mismatches == 0 && s0.repaired == 0);
+
+    auto* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    CHECK(mem != nullptr);
+    uint8_t expect[31]{};
+    for (size_t i = 0; i < sizeof(expect); ++i) expect[i] = static_cast<uint8_t>(0x41 + (i % 26));
+    std::memcpy(mem, expect, sizeof(expect));
+
+    CHECK(!probes::register_emu_patch(nullptr, expect, 8));
+    CHECK(!probes::register_emu_patch(mem, nullptr, 8));
+    CHECK(!probes::register_emu_patch(mem, expect, 0));
+    CHECK(!probes::register_emu_patch(mem, expect, 33));
+
+    CHECK(probes::register_emu_patch(mem, expect, sizeof(expect)));
+    probes::EmuIntegrityStats s1 = probes::verify_emu_integrity(false);
+    CHECK(s1.monitored == 1 && s1.mismatches == 0);
+
+    // Re-registering the same address updates in place; no duplicate record.
+    CHECK(probes::register_emu_patch(mem, expect, sizeof(expect)));
+    CHECK(probes::verify_emu_integrity(false).monitored == 1);
+
+    // Tamper and detect without repair, then repair and confirm restoration.
+    mem[5] ^= 0xFF;
+    mem[30] ^= 0x01;
+    probes::EmuIntegrityStats s2 = probes::verify_emu_integrity(false);
+    CHECK(s2.monitored == 1 && s2.mismatches == 1 && s2.repaired == 0);
+    CHECK(mem[5] != expect[5]);
+    probes::EmuIntegrityStats s3 = probes::verify_emu_integrity(true);
+    CHECK(s3.mismatches == 1 && s3.repaired == 1);
+    CHECK(std::memcmp(mem, expect, sizeof(expect)) == 0);
+    CHECK(probes::verify_emu_integrity(false).mismatches == 0);
+
+    // Watchdog service repairs the same record and counts it in response stats.
+    response::reset();
+    mem[7] ^= 0xFF;
+    CHECK(response::service());
+    response::Stats rs = response::stats();
+    CHECK(rs.integrity_checks == 1 && rs.integrity_mismatches == 1 && rs.integrity_repairs == 1);
+    CHECK(std::memcmp(mem, expect, sizeof(expect)) == 0);
+    response::reset();
+
+    // Hook removal drops the record; tampering afterwards is not reported.
+    probes::unregister_emu_patch(mem);
+    CHECK(probes::verify_emu_integrity(false).monitored == 0);
+    mem[0] ^= 0xFF;
+    CHECK(probes::verify_emu_integrity(false).mismatches == 0);
+
+    // A second record at a different address is tracked independently.
+    uint8_t small[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    std::memcpy(mem + 0x100, small, sizeof(small));
+    CHECK(probes::register_emu_patch(mem + 0x100, small, sizeof(small)));
+    CHECK(probes::verify_emu_integrity(false).monitored == 1);
+    mem[0x103] = 0x99;
+    probes::EmuIntegrityStats s4 = probes::verify_emu_integrity(true);
+    CHECK(s4.mismatches == 1 && s4.repaired == 1 && std::memcmp(mem + 0x100, small, sizeof(small)) == 0);
+    probes::unregister_emu_patch(mem + 0x100);
+    probes::reset_emu_integrity();
+    CHECK(probes::verify_emu_integrity(false).monitored == 0);
+    VirtualFree(mem, 0, MEM_RELEASE);
+    ++g_pass;
+}
+
 volatile uintptr_t g_spoof_seen_ra = 0;
 uint64_t spoof_test_target(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     g_spoof_seen_ra = reinterpret_cast<uintptr_t>(_ReturnAddress());
@@ -1746,6 +1814,7 @@ int main() {
     test_tls_and_ldr_notify();
     test_dr_arming_repair();
     test_response_integrity();
+    test_emu_integrity();
     test_stack_spoof();
     test_telemetry_abi();
     test_p2_hardening();

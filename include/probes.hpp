@@ -81,6 +81,23 @@ struct IntegrityStats {
 // Verifies every installed ntdll patch and its cave thunk; optionally repairs
 // drifted bytes in place.
 IntegrityStats verify_nt_integrity(bool repair);
+// Emulator-owned patches (payload code patches, hooked IAT slots, hook
+// trampolines, raw-syscall stubs and relays). Registered right after each
+// patch is applied; the watchdog verifies and repairs them alongside ntdll.
+struct EmuIntegrityStats {
+    uint32_t monitored = 0;
+    uint32_t mismatches = 0;
+    uint32_t repaired = 0;
+};
+// Registers `len` expected bytes at `addr` (1..32). Re-registering the same
+// address replaces the expected bytes and does not add a slot. Returns false
+// for invalid arguments or when the registry is full.
+bool register_emu_patch(const void* addr, const void* expected, size_t len);
+// Removes a previously registered address (hook removal / test cleanup).
+void unregister_emu_patch(const void* addr);
+// Drops every emulator integrity record; test-only.
+void reset_emu_integrity();
+EmuIntegrityStats verify_emu_integrity(bool repair);
 struct PatchOp {
     uint8_t* addr = nullptr;
     const uint8_t* orig = nullptr;

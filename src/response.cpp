@@ -74,12 +74,18 @@ bool service() {
     // raw stubs, and re-run the live Luau guard/profile refresh so the
     // detector noise also tightens the surfaces it probed.
     const probes::IntegrityStats st = probes::verify_nt_integrity(true);
+    const probes::EmuIntegrityStats emu = probes::verify_emu_integrity(true);
     g_checks.fetch_add(1, std::memory_order_relaxed);
-    g_checks_failed.fetch_add(st.mismatches, std::memory_order_relaxed);
-    g_repairs.fetch_add(st.repaired, std::memory_order_relaxed);
+    g_mismatches.fetch_add(st.mismatches + emu.mismatches, std::memory_order_relaxed);
+    g_checks_failed.fetch_add(st.mismatches + emu.mismatches, std::memory_order_relaxed);
+    g_repairs.fetch_add(st.repaired + emu.repaired, std::memory_order_relaxed);
     if (st.mismatches != 0) {
         detlog::trace_fmt("response: integrity mismatch=%u repaired=%u monitored=%u", st.mismatches, st.repaired,
                           st.monitored);
+    }
+    if (emu.mismatches != 0) {
+        detlog::trace_fmt("response: emu integrity mismatch=%u repaired=%u monitored=%u", emu.mismatches, emu.repaired,
+                          emu.monitored);
     }
     probes::service_dr_arming();
     if ((pending & 2u) != 0) probes::scan_raw_syscall_surveillance();

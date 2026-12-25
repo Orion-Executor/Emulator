@@ -6,6 +6,29 @@ All notable changes for **2026-12-22** and **2026-12-23** are documented here.
 
 Baseline client: `0.751.0.7511602` (`version-c1f9d027352b4852`).
 
+### Emulator Integrity Monitor (2026-12-25)
+
+- **Registration table for emulator-owned patches**: `probes::register_emu_patch`
+  records expected bytes at an address (1–32 bytes, up to 1024 records,
+  replace-in-place on re-register; `unregister_emu_patch` for hook removal).
+  Wired into `image::patch` (payload `png`/`lua`), `image::proxy`, the
+  multiplexer poke, `hooks::hook_in` slot + trampoline (released on
+  `hook_out`/`tramp_free`), hooked IAT slots with their `FF 25` pad stubs in
+  `image::imp`, and raw-syscall stub patches + relays in
+  `install_raw_syscall_guard`.
+- **Watchdog verification and repair**: `response::service()` now also runs
+  `probes::verify_emu_integrity(true)` on the existing 1 s boosted / 5 s
+  normal cadence, repairs drifted bytes under `FlushInstructionCache`, counts
+  mismatches/repairs in `response::Stats`, and logs
+  `response: emu integrity mismatch=... repaired=... monitored=...` only on
+  drift. Also fixed `response::Stats::integrity_mismatches` not being
+  incremented for ntdll mismatches.
+- **Diagnostics**: boot traces `emu integrity monitored=... mismatches=...`;
+  telemetry `health_flags` bit 2 reports the table clean (schema 5 unchanged).
+- Live verification: DEBUG and STEALTH both alive, `emu integrity monitored=92
+  mismatches=0`, no drift across the watchdog window; native suite **26 passed,
+  0 failed**.
+
 ### Multi-Instance Hardening (2026-12-25)
 
 - **NtQuerySystemInformation process filter**: class 5 (`SystemProcessInformation`)

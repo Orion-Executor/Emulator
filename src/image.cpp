@@ -286,6 +286,15 @@ bool imp(uint8_t* base) {
             detlog::fatal_fmt("FAIL imp poke %s!%s rva=0x%X", mod_name, symbol, slot_rva);
             return false;
         }
+        if (is_hooked) {
+            uint8_t slot_value[sizeof(uintptr_t)]{};
+            std::memcpy(slot_value, &val, sizeof(val));
+            probes::register_emu_patch(base + slot_rva, slot_value, sizeof(slot_value));
+            if (val != reinterpret_cast<uintptr_t>(wrapped)) {
+                const auto jmp = util::jmp_abs(wrapped);
+                probes::register_emu_patch(reinterpret_cast<const void*>(val), jmp.data(), jmp.size());
+            }
+        }
         return true;
     };
 
@@ -314,6 +323,7 @@ bool patch(uint8_t* at, const uint8_t* old_bytes, const uint8_t* new_bytes, size
     if (std::memcmp(at, new_bytes, len) == 0) {
         detlog::det(detlog::DetSource::Emulator, detlog::DetKind::PatchApplied, detlog::DetVerdict::Observed, 0, rva,
                     len, 0, 0);
+        probes::register_emu_patch(at, new_bytes, len);
         return true;
     }
     if (std::memcmp(at, old_bytes, len) != 0 || !util::wr(at, new_bytes, len, PAGE_EXECUTE_READ)) {
@@ -323,7 +333,9 @@ bool patch(uint8_t* at, const uint8_t* old_bytes, const uint8_t* new_bytes, size
     }
     detlog::det(detlog::DetSource::Emulator, detlog::DetKind::PatchApplied, detlog::DetVerdict::Observed, 0, rva, len,
                 0, 0);
-    return std::memcmp(at, new_bytes, len) == 0;
+    if (std::memcmp(at, new_bytes, len) != 0) return false;
+    probes::register_emu_patch(at, new_bytes, len);
+    return true;
 }
 
 bool png(uint8_t* base) {
@@ -347,7 +359,9 @@ bool proxy(uint8_t* base) {
     uint8_t* at = base + L.proxy_rva;
     if (*at > 1) return false;
     uint8_t zero = 0;
-    return util::poke(at, &zero, 1);
+    if (!util::poke(at, &zero, 1)) return false;
+    probes::register_emu_patch(at, &zero, 1);
+    return true;
 }
 
 bool token(uint64_t& out) {
