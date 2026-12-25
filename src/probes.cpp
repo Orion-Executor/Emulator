@@ -433,6 +433,15 @@ bool raw_stub_detect_impl(const uint8_t* p, size_t len, RawStubInfo& out) {
     return false;
 }
 
+bool safe_copy_code(void* dst, const void* src, size_t len) noexcept {
+    __try {
+        std::memcpy(dst, src, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 uint8_t* alloc_relay_page_near(uintptr_t anchor, size_t size) {
     if (size == 0) return nullptr;
     SYSTEM_INFO si{};
@@ -643,106 +652,126 @@ uint8_t* relay_for_ssn_snapshot(uint32_t ssn) {
 
 void scan_exec_region(const RawRegionKey& key, uint32_t& found, uint32_t& patched, uint32_t& skipped,
                       uint32_t& indirect) {
-    if (key.size < 10 || key.base > UINTPTR_MAX - key.size) return;
-    uint8_t* base = reinterpret_cast<uint8_t*>(key.base);
-    uint8_t* end = base + key.size;
-    const uint8_t* p = base;
-    while (static_cast<size_t>(end - p) >= 10) {
-        const size_t avail = static_cast<size_t>(end - p);
-        const uint8_t* h4c = static_cast<const uint8_t*>(std::memchr(p, 0x4C, avail));
-        const uint8_t* hb8 = static_cast<const uint8_t*>(std::memchr(p, 0xB8, avail));
-        const uint8_t* hff = static_cast<const uint8_t*>(std::memchr(p, 0xFF, avail));
-        const uint8_t* hit = nullptr;
-        auto take = [&](const uint8_t* cand) { if (cand && (!hit || cand < hit)) hit = cand; };
-        take(h4c);
-        take(hb8);
-        take(hff);
-        if (!hit) break;
-        if (hit == hff && static_cast<size_t>(end - hit) >= 6 && hit[1] == 0x25) {
-            int32_t disp = 0;
-            std::memcpy(&disp, hit + 2, sizeof(disp));
-            const uint8_t* slot = hit + 6 + disp;
-            if (slot >= base && slot + 8 <= end) {
-                uintptr_t target = 0;
-                std::memcpy(&target, slot, sizeof(target));
-                const uint8_t* tgt = reinterpret_cast<const uint8_t*>(target);
-                MEMORY_BASIC_INFORMATION tmi{};
-                const bool readable = tgt && VirtualQuery(tgt, &tmi, sizeof(tmi)) == sizeof(tmi) &&
-                                      tmi.State == MEM_COMMIT && !(tmi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
-                                      (tmi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                                                      PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                                                      PAGE_EXECUTE_WRITECOPY)) &&
-                                      reinterpret_cast<uintptr_t>(tgt) + 14 <=
-                                          reinterpret_cast<uintptr_t>(tmi.BaseAddress) + tmi.RegionSize;
-                RawStubInfo tinfo{};
-                if (readable && raw_stub_detect_impl(tgt, 14, tinfo)) {
-                    ++found;
-                    ++indirect;
-                    uint8_t* relay = relay_for_ssn_snapshot(tinfo.ssn);
-                    bool did_patch = false;
-                    uint8_t* gadget = const_cast<uint8_t*>(hit);
-                    if (relay) {
-                        const int64_t diff = static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay)) -
-                                             static_cast<int64_t>(reinterpret_cast<uintptr_t>(gadget + 5));
-                        if (diff >= -2147483647LL - 1 && diff <= 2147483647LL) {
-                            uint8_t patch[6];
-                            patch[0] = 0xE9;
-                            const int32_t rel = static_cast<int32_t>(diff);
-                            std::memcpy(patch + 1, &rel, sizeof(rel));
-                            patch[5] = 0x90;
-                            did_patch = write_code_bytes(gadget, patch, sizeof(patch));
+    if (key.size < 14 || key.base > UINTPTR_MAX - key.size) return;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(key.base);
+    // Executable regions can be freed or turned into guard pages while the
+    // surveillance thread walks them. Copy bounded chunks through an SEH
+    // guard instead of reading the live range directly.
+    uint8_t buf[4096 + 16];
+    size_t buf_len = 0;
+    size_t done = 0;
+    while (done < key.size) {
+        const size_t remain = key.size - done;
+        const size_t chunk = remain < 4096 ? remain : 4096;
+        if (!safe_copy_code(buf + buf_len, base + done, chunk)) {
+            buf_len = 0;
+            done += chunk;
+            continue;
+        }
+        const size_t total = buf_len + chunk;
+        const uintptr_t buf_base = key.base + done - buf_len;
+        size_t scan_pos = 0;
+        while (scan_pos + 14 <= total) {
+            const uint8_t* window = buf + scan_pos;
+            const size_t window_len = total - scan_pos - 13;
+            const uint8_t* h4c = static_cast<const uint8_t*>(std::memchr(window, 0x4C, window_len));
+            const uint8_t* hb8 = static_cast<const uint8_t*>(std::memchr(window, 0xB8, window_len));
+            const uint8_t* hff = static_cast<const uint8_t*>(std::memchr(window, 0xFF, window_len));
+            const uint8_t* hit = nullptr;
+            auto take = [&](const uint8_t* cand) {
+                if (cand && (!hit || cand < hit)) hit = cand;
+            };
+            take(h4c);
+            take(hb8);
+            take(hff);
+            if (!hit) break;
+            const size_t off = static_cast<size_t>(hit - buf);
+            const uintptr_t stub_addr = buf_base + off;
+
+            if (*hit == 0xFF && off + 6 <= total && hit[1] == 0x25) {
+                int32_t disp = 0;
+                std::memcpy(&disp, hit + 2, sizeof(disp));
+                const uintptr_t slot_addr = stub_addr + 6 + static_cast<int64_t>(disp);
+                if (slot_addr >= key.base && slot_addr <= key.base + key.size - 8) {
+                    uintptr_t target = 0;
+                    if (safe_copy_code(&target, reinterpret_cast<const void*>(slot_addr), sizeof(target))) {
+                        uint8_t tbytes[14]{};
+                        RawStubInfo tinfo{};
+                        if (target != 0 &&
+                            safe_copy_code(tbytes, reinterpret_cast<const void*>(target), sizeof(tbytes)) &&
+                            raw_stub_detect_impl(tbytes, sizeof(tbytes), tinfo)) {
+                            ++found;
+                            ++indirect;
+                            uint8_t* relay = relay_for_ssn_snapshot(tinfo.ssn);
+                            bool did_patch = false;
+                            uint8_t* gadget = reinterpret_cast<uint8_t*>(stub_addr);
+                            if (relay) {
+                                const int64_t diff = static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay)) -
+                                                     static_cast<int64_t>(stub_addr + 5);
+                                if (diff >= -2147483647LL - 1 && diff <= 2147483647LL) {
+                                    uint8_t patch[6];
+                                    patch[0] = 0xE9;
+                                    const int32_t rel = static_cast<int32_t>(diff);
+                                    std::memcpy(patch + 1, &rel, sizeof(rel));
+                                    patch[5] = 0x90;
+                                    did_patch = write_code_bytes(gadget, patch, sizeof(patch));
+                                }
+                            }
+                            if (did_patch) {
+                                ++patched;
+                            } else {
+                                ++skipped;
+                            }
+                            const uint64_t detail = (did_patch ? 1ULL : 0ULL) | (5ULL << 8) | (6ULL << 16);
+                            detlog::det(detlog::DetSource::Emulator, detlog::DetKind::RawSyscall,
+                                        detlog::DetVerdict::Suspicious, EMU_RETURN_ADDRESS(), stub_addr, tinfo.ssn,
+                                        reinterpret_cast<uintptr_t>(relay), detail);
+                            scan_pos = off + 6;
+                            continue;
                         }
                     }
-                    if (did_patch) {
-                        ++patched;
-                    } else {
-                        ++skipped;
+                }
+                scan_pos = off + 1;
+                continue;
+            }
+
+            RawStubInfo info{};
+            if (raw_stub_detect_impl(buf + off, total - off, info)) {
+                ++found;
+                if (info.style == 1 || info.style == 2 || info.style == 4) ++indirect;
+                uint8_t* stub = reinterpret_cast<uint8_t*>(stub_addr);
+                uint8_t* relay = relay_for_ssn_snapshot(info.ssn);
+                bool did_patch = false;
+                if (relay) {
+                    const int64_t diff = static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay)) -
+                                         static_cast<int64_t>(stub_addr + 5);
+                    if (diff >= -2147483647LL - 1 && diff <= 2147483647LL) {
+                        uint8_t patch[10];
+                        patch[0] = 0xE9;
+                        const int32_t rel = static_cast<int32_t>(diff);
+                        std::memcpy(patch + 1, &rel, sizeof(rel));
+                        std::memset(patch + 5, 0x90, 5);
+                        did_patch = write_code_bytes(stub, patch, sizeof(patch));
                     }
-                    const uint64_t detail = (did_patch ? 1ULL : 0ULL) | (5ULL << 8) | (6ULL << 16);
-                    detlog::det(detlog::DetSource::Emulator, detlog::DetKind::RawSyscall,
-                                detlog::DetVerdict::Suspicious, EMU_RETURN_ADDRESS(),
-                                reinterpret_cast<uintptr_t>(gadget), tinfo.ssn, reinterpret_cast<uintptr_t>(relay),
-                                detail);
-                    p = hit + 6;
-                    continue;
                 }
-            }
-            p = hit + 1;
-            continue;
-        }
-        RawStubInfo info{};
-        if (raw_stub_detect_impl(hit, static_cast<size_t>(end - hit), info)) {
-            ++found;
-            if (info.style == 1 || info.style == 2 || info.style == 4) ++indirect;
-            uint8_t* stub = const_cast<uint8_t*>(hit);
-            uint8_t* relay = relay_for_ssn_snapshot(info.ssn);
-            bool did_patch = false;
-            if (relay) {
-                const int64_t diff = static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay)) -
-                                     static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub + 5));
-                if (diff >= -2147483647LL - 1 && diff <= 2147483647LL) {
-                    uint8_t patch[10];
-                    patch[0] = 0xE9;
-                    const int32_t rel = static_cast<int32_t>(diff);
-                    std::memcpy(patch + 1, &rel, sizeof(rel));
-                    std::memset(patch + 5, 0x90, 5);
-                    did_patch = write_code_bytes(stub, patch, sizeof(patch));
+                if (did_patch) {
+                    ++patched;
+                } else {
+                    ++skipped;
                 }
+                const uint64_t detail = (did_patch ? 1ULL : 0ULL) | (static_cast<uint64_t>(info.style) << 8) |
+                                        (static_cast<uint64_t>(info.len) << 16);
+                detlog::det(detlog::DetSource::Emulator, detlog::DetKind::RawSyscall, detlog::DetVerdict::Suspicious,
+                            EMU_RETURN_ADDRESS(), stub_addr, info.ssn, reinterpret_cast<uintptr_t>(relay), detail);
+                scan_pos = off + std::max<size_t>(info.len, 1);
+                continue;
             }
-            if (did_patch) {
-                ++patched;
-            } else {
-                ++skipped;
-            }
-            const uint64_t detail = (did_patch ? 1ULL : 0ULL) | (static_cast<uint64_t>(info.style) << 8) |
-                                    (static_cast<uint64_t>(info.len) << 16);
-            detlog::det(detlog::DetSource::Emulator, detlog::DetKind::RawSyscall, detlog::DetVerdict::Suspicious,
-                        EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(stub), info.ssn,
-                        reinterpret_cast<uintptr_t>(relay), detail);
-            p = hit + std::max<size_t>(info.len, 1);
-            continue;
+            scan_pos = off + 1;
         }
-        p = hit + 1;
+        const size_t keep = total < 13 ? total : 13;
+        std::memmove(buf, buf + total - keep, keep);
+        buf_len = keep;
+        done += chunk;
     }
 }
 
@@ -4107,9 +4136,10 @@ bool query_committed_raw(const void* addr) {
     if (fn) {
         SIZE_T ret = 0;
         NTSTATUS st = fn(GetCurrentProcess(), const_cast<void*>(addr), 0, &mbi, sizeof(mbi), &ret);
-        return st >= 0 && mbi.State == MEM_COMMIT;
+        return st >= 0 && mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
     }
-    return VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT;
+    return VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT &&
+           (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
 }
 
 namespace {
