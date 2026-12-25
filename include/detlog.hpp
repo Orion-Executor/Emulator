@@ -106,6 +106,11 @@ void write_status(const char* stage, uint32_t code, const char* detail);
 // Same body write_status() puts on disk, without touching the disk. Returns the
 // number of bytes written, or -1 when the caller's buffer is too small.
 int status_text(char* out, size_t cap);
+// Builds `<dir>\<stem>.<ext>` (or `<dir>\<stem>.<index>.<ext>` when index > 0).
+// When multi is true the process id is inserted before the optional index and
+// extension: boot.log -> boot.<pid>.log, detlog.1.jsonl -> detlog.<pid>.1.jsonl.
+bool diagnostics_path(const wchar_t* dir, size_t dir_len, const wchar_t* stem, size_t index,
+                      const wchar_t* ext, bool multi, uint32_t pid, wchar_t (&out)[260]);
 const char* module_status();
 
 // Opens the status console at boot when debug_console is on. The window is

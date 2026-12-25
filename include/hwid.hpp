@@ -14,11 +14,17 @@ bool is_guid_key_w(const wchar_t* name);
 // every spoofed surface derives from one seed across launches.
 bool store_profile_seed(uint32_t value);
 // Human-readable source of the active seed: explicit, rotate, persisted,
-// stable, fallback or off.
+// stable, fallback or off; a "+inst" suffix marks a per-process instance salt.
 const char* seed_mode();
 
 // Exposed for unit tests
 uint32_t derive_seed(const uint8_t* tag, size_t tag_len, const uint8_t* material, size_t mat_len);
+// Multi-instance seed salt: mixes the base seed with a process id so concurrent
+// clients derive distinct device fingerprints. Pure and deterministic.
+uint32_t instance_seed(uint32_t base, uint32_t pid);
+// Applies instance_seed(base, current pid) when multi_instance and
+// multi_instance_seed are both enabled, otherwise returns base unchanged.
+uint32_t active_seed(uint32_t base);
 // One generated machine name shared by GetComputerNameW/A and GetComputerNameEx*.
 void machine_name(uint32_t seed_val, wchar_t* out, size_t cap);
 // Deterministic volume serial; normalises C:\, c:\ and \\?\C:\... to one key.

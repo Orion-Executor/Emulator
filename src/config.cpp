@@ -31,6 +31,7 @@ constexpr uint32_t BIT_DEBUG_CONSOLE = 1u << 10;
 constexpr uint32_t BIT_MULTI_INSTANCE = 1u << 11;
 constexpr uint32_t BIT_IAT_CLEAN = 1u << 12;
 constexpr uint32_t BIT_WIN_CRASH_DIALOG = 1u << 13;
+constexpr uint32_t BIT_MULTI_INSTANCE_SEED = 1u << 14;
 
 constexpr uint32_t DEFAULT_BITS =
     (DEBUG_LOG ? BIT_DEBUG : 0u) | (DEBUG_CONSOLE ? BIT_DEBUG_CONSOLE : 0u) | (ROTATE_HWID ? BIT_ROTATE : 0u) |
@@ -38,7 +39,7 @@ constexpr uint32_t DEFAULT_BITS =
     (RAND_HWID ? BIT_RAND_HWID : 0u) | (RAND_ID ? BIT_RAND_ID : 0u) | (LOAD_MODULE ? BIT_LOAD_MODULE : 0u) |
     (STEALTH ? BIT_STEALTH : 0u) | (STATUS_FILE ? BIT_STATUS_FILE : 0u) |
     (MULTI_INSTANCE ? BIT_MULTI_INSTANCE : 0u) | (IAT_CLEAN ? BIT_IAT_CLEAN : 0u) |
-    (WIN_CRASH_DIALOG ? BIT_WIN_CRASH_DIALOG : 0u);
+    (WIN_CRASH_DIALOG ? BIT_WIN_CRASH_DIALOG : 0u) | (MULTI_INSTANCE_SEED ? BIT_MULTI_INSTANCE_SEED : 0u);
 
 std::atomic<uint32_t> g_bits{DEFAULT_BITS};
 std::atomic<bool> g_has_seed{false};
@@ -70,6 +71,8 @@ constexpr orion::emu_api::FlagInfo FLAGS[] = {
     {"violation_enable", BIT_VIOLATION, orion::emu_api::Effect::NextAttach, "violation monitor"},
     {"stealth", BIT_STEALTH, orion::emu_api::Effect::NextAttach, "hide from PEB and wipe headers"},
     {"multi_instance", BIT_MULTI_INSTANCE, orion::emu_api::Effect::NextAttach, "isolate ROBLOX_singleton"},
+    {"multi_instance_seed", BIT_MULTI_INSTANCE_SEED, orion::emu_api::Effect::NextAttach,
+     "salt hwid/id seed per process (multi-instance)"},
     {"iat_clean", BIT_IAT_CLEAN, orion::emu_api::Effect::NextAttach, "keep sensitive IAT slots original"},
     {"load_module", BIT_LOAD_MODULE, orion::emu_api::Effect::NextAttach, "load Module.dll at boot"},
     {"win_crash_dialog", BIT_WIN_CRASH_DIALOG, orion::emu_api::Effect::NextAttach, "let Windows show its crash dialog"},
@@ -325,6 +328,7 @@ BOOL CALLBACK init_once_cb(PINIT_ONCE, PVOID, PVOID*) {
         {L"Stealth", L"EMU_STEALTH", BIT_STEALTH},
         {L"StatusFile", L"EMU_STATUS_FILE", BIT_STATUS_FILE},
         {L"MultiInstance", L"EMU_MULTI_INSTANCE", BIT_MULTI_INSTANCE},
+        {L"MultiInstanceSeed", L"EMU_MULTI_INSTANCE_SEED", BIT_MULTI_INSTANCE_SEED},
         {L"IatClean", L"EMU_IAT_CLEAN", BIT_IAT_CLEAN},
         {L"WinCrashDialog", L"EMU_WIN_CRASH_DIALOG", BIT_WIN_CRASH_DIALOG},
     };
@@ -567,6 +571,9 @@ bool status_file() {
 bool multi_instance() {
     return is_on(BIT_MULTI_INSTANCE);
 }
+bool multi_instance_seed() {
+    return is_on(BIT_MULTI_INSTANCE_SEED);
+}
 bool iat_clean() {
     return is_on(BIT_IAT_CLEAN);
 }
@@ -670,7 +677,7 @@ int seed_set(const char* profile) {
     g_has_seed.store(v.has_hwid_seed, std::memory_order_release);
     g_hwid_seed.store(v.hwid_seed, std::memory_order_release);
     if (v.has_hwid_seed) {
-        state::set_seed(v.hwid_seed);
+        state::set_seed(hwid::active_seed(v.hwid_seed));
         hwid::store_profile_seed(v.hwid_seed);
     }
     return 1;

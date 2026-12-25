@@ -22,6 +22,7 @@ inline constexpr bool TLS_ENABLE = true;
 inline constexpr bool VIOLATION_ENABLE = true;
 inline constexpr bool STATUS_FILE = false;
 inline constexpr bool MULTI_INSTANCE = true;
+inline constexpr bool MULTI_INSTANCE_SEED = false;
 inline constexpr bool IAT_CLEAN = true;
 // Environment switches name every bit the same way, so one list serves the
 // compiled defaults, the registry, emu.ini and the environment.
@@ -56,6 +57,10 @@ bool stealth();
 // is on so a stealthy launch leaves no snapshots behind.
 bool status_file();
 bool multi_instance();
+// Opt-in: salt the HWID/ID seed with the process id so concurrent clients look
+// like distinct devices. Requires multi_instance; the stored profile seed stays
+// the unsalted base value.
+bool multi_instance_seed();
 bool iat_clean();
 bool win_crash_dialog();
 const wchar_t* module_dll();

@@ -6,6 +6,29 @@ All notable changes for **2026-12-22** and **2026-12-23** are documented here.
 
 Baseline client: `0.751.0.7511602` (`version-c1f9d027352b4852`).
 
+### Multi-Instance Hardening (2026-12-25)
+
+- **NtQuerySystemInformation process filter**: class 5 (`SystemProcessInformation`)
+  now drops other `RobloxPlayerBeta.exe` entries in place and relinks the
+  `NextEntryOffset` chain, so a raw native process walk no longer sees sibling
+  clients.
+- **Ntdll-level object isolation**: added inline hooks and IAT wrappers for
+  `NtCreateEvent`, `NtOpenEvent`, `NtCreateMutant`, `NtOpenMutant` and
+  `NtCreateSection`; `OBJECT_ATTRIBUTES.ObjectName` gets the same `_<pid>`
+  scope the kernel32 wrappers apply. The suffix is idempotent (already-scoped
+  names pass through), and `.mtx`/`.shm` matches now require `roblox` in the
+  name instead of catching unrelated objects.
+- **Per-PID diagnostics**: with `multi_instance` on, `boot.log`,
+  `detlog*.jsonl`, `emu_status.txt` and `%TEMP%\emu_boot.log` gain a `.<pid>`
+  segment so concurrent clients no longer collide on the same files.
+- **Per-instance HWID seed (opt-in)**: new `multi_instance_seed` flag
+  (`HKCU\Software\Emu4080\MultiInstanceSeed`, `EMU_MULTI_INSTANCE_SEED`)
+  derives the active seed as `instance_seed(base, pid)` while keeping the
+  stored `ProfileSeed` as the unsalted base; `hwid::seed_mode()` reports the
+  `+inst` suffix.
+- Native suite reached **25 passed, 0 failed**; the ntdll inline target count
+  grows from 23 to 28 within the 32-slot cap.
+
 ### Defense-in-Depth Hardening P4 (2026-12-23)
 
 - **Module trust counters and policy tests**: `module_trust::stats()` tracks

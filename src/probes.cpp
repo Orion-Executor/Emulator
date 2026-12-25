@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <mutex>
 #include <vector>
 
@@ -101,6 +102,11 @@ using NtQoFn = NTSTATUS(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 using NtGctFn = NTSTATUS(WINAPI*)(HANDLE, PVOID);
 using NtSitFn = NTSTATUS(WINAPI*)(HANDLE, ULONG, PVOID, ULONG);
 using NtOpenSecFn = NTSTATUS(WINAPI*)(PHANDLE, ACCESS_MASK, PVOID);
+using NtCreateEventFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, ULONG, BOOLEAN);
+using NtOpenEventFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID);
+using NtCreateMutantFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, BOOLEAN);
+using NtOpenMutantFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID);
+using NtCreateSectionFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, PLARGE_INTEGER, ULONG, ULONG, HANDLE);
 using NtGetNextThrFn = NTSTATUS(WINAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
 using LdrGpaFn = NTSTATUS(WINAPI*)(HMODULE, PVOID, ULONG, PVOID*);
 using LdrGetDllFn = NTSTATUS(WINAPI*)(PWSTR, PULONG, PVOID, HMODULE*);
@@ -317,6 +323,11 @@ std::atomic<void*> g_nt_readvm{nullptr};
 std::atomic<void*> g_nt_writevm{nullptr};
 std::atomic<void*> g_nt_freevm{nullptr};
 std::atomic<void*> g_nt_dupobj{nullptr};
+std::atomic<void*> g_nt_create_event{nullptr};
+std::atomic<void*> g_nt_open_event{nullptr};
+std::atomic<void*> g_nt_create_mutant{nullptr};
+std::atomic<void*> g_nt_open_mutant{nullptr};
+std::atomic<void*> g_nt_create_section{nullptr};
 std::atomic<void*> g_find_first_w{nullptr};
 std::atomic<void*> g_find_first_a{nullptr};
 std::atomic<void*> g_find_first_ex_w{nullptr};
@@ -1301,12 +1312,38 @@ bool ends_with_ci_a(const char* s, const char* suffix) {
     return _stricmp(s + (len - slen), suffix) == 0;
 }
 
+bool contains_ci_a(const char* s, const char* needle) {
+    if (!s || !needle || !*needle) return false;
+    const size_t nlen = std::strlen(needle);
+    for (const char* p = s; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               std::tolower(static_cast<unsigned char>(p[i])) == std::tolower(static_cast<unsigned char>(needle[i]))) {
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+bool contains_ci_w(const wchar_t* s, const wchar_t* needle) {
+    if (!s || !needle || !*needle) return false;
+    const size_t nlen = std::wcslen(needle);
+    for (const wchar_t* p = s; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] && towlower(p[i]) == towlower(needle[i])) ++i;
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+// Only names that carry the Roblox prefix (or the known singleton tokens) are
+// scoped. A bare ".mtx"/".shm" suffix used to catch unrelated objects.
 bool is_singleton_name_a(const char* name) {
     if (!name || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
     return std::strstr(name, "ROBLOX_singleton") != nullptr ||
-           std::strstr(name, "robloxStartedEvent") != nullptr ||
-           std::strstr(name, "RBXMAINWND-") != nullptr ||
-           ends_with_ci_a(name, ".mtx") || ends_with_ci_a(name, ".shm");
+           std::strstr(name, "robloxStartedEvent") != nullptr || std::strstr(name, "RBXMAINWND-") != nullptr ||
+           ((ends_with_ci_a(name, ".mtx") || ends_with_ci_a(name, ".shm")) && contains_ci_a(name, "roblox"));
 }
 
 bool ends_with_ci_w_str(const wchar_t* s, size_t len, const wchar_t* suffix) {
@@ -1320,27 +1357,113 @@ bool is_singleton_name_w(const wchar_t* name) {
     if (!name || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
     size_t wlen = std::wcslen(name);
     return std::wcsstr(name, L"ROBLOX_singleton") != nullptr ||
-           std::wcsstr(name, L"robloxStartedEvent") != nullptr ||
-           std::wcsstr(name, L"RBXMAINWND-") != nullptr ||
-           ends_with_ci_w_str(name, wlen, L".mtx") || ends_with_ci_w_str(name, wlen, L".shm");
+           std::wcsstr(name, L"robloxStartedEvent") != nullptr || std::wcsstr(name, L"RBXMAINWND-") != nullptr ||
+           ((ends_with_ci_w_str(name, wlen, L".mtx") || ends_with_ci_w_str(name, wlen, L".shm")) &&
+            contains_ci_w(name, L"roblox"));
+}
+
+// The kernel32 wrapper scopes the name before kernelbase calls the ntdll stub;
+// the ntdll wrapper then sees it again. A name already carrying this process's
+// suffix is returned unchanged so it is never scoped twice.
+bool has_pid_suffix_a(const char* name) {
+    if (!name) return false;
+    char suffix[24]{};
+    int n = std::snprintf(suffix, sizeof(suffix), "_%lu", static_cast<unsigned long>(GetCurrentProcessId()));
+    if (n <= 0) return false;
+    const size_t len = std::strlen(name);
+    return len > static_cast<size_t>(n) && _stricmp(name + len - static_cast<size_t>(n), suffix) == 0;
+}
+
+bool has_pid_suffix_w(const wchar_t* name, size_t len) {
+    if (!name) return false;
+    wchar_t suffix[24]{};
+    int n = swprintf_s(suffix, L"_%lu", static_cast<unsigned long>(GetCurrentProcessId()));
+    if (n <= 0) return false;
+    return len > static_cast<size_t>(n) && _wcsicmp(name + len - static_cast<size_t>(n), suffix) == 0;
 }
 
 // A name too long to scope is used as it came: copying half of it into a fixed
 // buffer would hand the client a different object under the same prefix.
 const char* isolate_name_a(const char* name, char (&buf)[MAX_PATH]) {
-    if (config::multi_instance() && is_singleton_name_a(name)) {
-        int n = std::snprintf(buf, sizeof(buf), "%s_%lu", name, GetCurrentProcessId());
+    if (config::multi_instance() && is_singleton_name_a(name) && !has_pid_suffix_a(name)) {
+        int n = std::snprintf(buf, sizeof(buf), "%s_%lu", name, static_cast<unsigned long>(GetCurrentProcessId()));
         if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) return buf;
     }
     return name;
 }
 
 const wchar_t* isolate_name_w(const wchar_t* name, wchar_t (&buf)[MAX_PATH]) {
-    if (config::multi_instance() && is_singleton_name_w(name)) {
-        int n = _snwprintf_s(buf, MAX_PATH, _TRUNCATE, L"%s_%lu", name, GetCurrentProcessId());
+    if (config::multi_instance() && is_singleton_name_w(name) && !has_pid_suffix_w(name, std::wcslen(name))) {
+        int n = _snwprintf_s(buf, MAX_PATH, _TRUNCATE, L"%s_%lu", name, static_cast<unsigned long>(GetCurrentProcessId()));
         if (n > 0) return buf;
     }
     return name;
+}
+
+// Ntdll-level object creation/opening (direct kernelbase/ntdll calls bypass the
+// kernel32 hooks) gets the same per-process name scoping. The OBJECT_ATTRIBUTES
+// copy and name buffers are stack-local to the wrapper call.
+struct NtObjectNameCopy {
+    NtObjectAttributes oa{};
+    NtUnicodeString name{};
+    wchar_t buf[MAX_PATH]{};
+};
+
+PVOID isolate_object_attributes(PVOID raw, NtObjectNameCopy& scratch) {
+    if (!raw || !config::multi_instance()) return raw;
+    const auto* oa = static_cast<const NtObjectAttributes*>(raw);
+    if (!oa->ObjectName || !oa->ObjectName->Buffer || oa->ObjectName->Length < 2) return raw;
+    const size_t wlen = oa->ObjectName->Length / sizeof(wchar_t);
+    if (wlen == 0 || wlen >= MAX_PATH) return raw;
+    wchar_t src[MAX_PATH]{};
+    std::memcpy(src, oa->ObjectName->Buffer, wlen * sizeof(wchar_t));
+    src[wlen] = L'\0';
+    const wchar_t* scoped = isolate_name_w(src, scratch.buf);
+    if (scoped == src) return raw;
+    const size_t slen = std::wcslen(scratch.buf);
+    if (slen == 0 || slen >= 0x8000u / sizeof(wchar_t)) return raw;
+    scratch.name.Length = static_cast<USHORT>(slen * sizeof(wchar_t));
+    scratch.name.MaximumLength = static_cast<USHORT>((slen + 1) * sizeof(wchar_t));
+    scratch.name.Buffer = scratch.buf;
+    scratch.oa = *oa;
+    scratch.oa.ObjectName = &scratch.name;
+    return &scratch.oa;
+}
+
+NTSTATUS WINAPI nt_create_event(PHANDLE out, ACCESS_MASK access, PVOID oa_raw, ULONG event_type, BOOLEAN initial) {
+    NtObjectNameCopy scratch;
+    PVOID oa = isolate_object_attributes(oa_raw, scratch);
+    auto fn = reinterpret_cast<NtCreateEventFn>(g_nt_create_event.load(std::memory_order_acquire));
+    return fn ? fn(out, access, oa, event_type, initial) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+}
+
+NTSTATUS WINAPI nt_open_event(PHANDLE out, ACCESS_MASK access, PVOID oa_raw) {
+    NtObjectNameCopy scratch;
+    PVOID oa = isolate_object_attributes(oa_raw, scratch);
+    auto fn = reinterpret_cast<NtOpenEventFn>(g_nt_open_event.load(std::memory_order_acquire));
+    return fn ? fn(out, access, oa) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+}
+
+NTSTATUS WINAPI nt_create_mutant(PHANDLE out, ACCESS_MASK access, PVOID oa_raw, BOOLEAN owner) {
+    NtObjectNameCopy scratch;
+    PVOID oa = isolate_object_attributes(oa_raw, scratch);
+    auto fn = reinterpret_cast<NtCreateMutantFn>(g_nt_create_mutant.load(std::memory_order_acquire));
+    return fn ? fn(out, access, oa, owner) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+}
+
+NTSTATUS WINAPI nt_open_mutant(PHANDLE out, ACCESS_MASK access, PVOID oa_raw) {
+    NtObjectNameCopy scratch;
+    PVOID oa = isolate_object_attributes(oa_raw, scratch);
+    auto fn = reinterpret_cast<NtOpenMutantFn>(g_nt_open_mutant.load(std::memory_order_acquire));
+    return fn ? fn(out, access, oa) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+}
+
+NTSTATUS WINAPI nt_create_section(PHANDLE out, ACCESS_MASK access, PVOID oa_raw, PLARGE_INTEGER max_size, ULONG page_prot,
+                                  ULONG alloc_attrs, HANDLE file) {
+    NtObjectNameCopy scratch;
+    PVOID oa = isolate_object_attributes(oa_raw, scratch);
+    auto fn = reinterpret_cast<NtCreateSectionFn>(g_nt_create_section.load(std::memory_order_acquire));
+    return fn ? fn(out, access, oa, max_size, page_prot, alloc_attrs, file) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
 }
 
 HANDLE WINAPI create_event_a(LPSECURITY_ATTRIBUTES sa, BOOL manual, BOOL initial, LPCSTR name) {
@@ -1762,6 +1885,10 @@ NTSTATUS WINAPI nt_qsi(ULONG cls, PVOID info, ULONG len, PULONG ret_len) {
     NTSTATUS st = fn ? fn(cls, info, len, ret_len) : win::STATUS_INVALID_ADDRESS_VAL;
     if (config::stealth() && st >= 0 && cls == 11) {
         filter_modules(info, len, 0);
+    } else if (config::multi_instance() && st >= 0 && cls == 5 && info && len >= 0x100) {
+        const ULONG used = (ret_len && *ret_len > 0 && *ret_len <= len) ? *ret_len : len;
+        const uint32_t kept = filter_process_information(info, used, static_cast<uint32_t>(GetCurrentProcessId()));
+        if (kept > 0 && ret_len) *ret_len = kept;
     }
     return st;
 }
@@ -2870,6 +2997,11 @@ const NtTarget* nt_targets(size_t& count) {
         {"NtQueryDirectoryFile", &g_nt_querydir, reinterpret_cast<void*>(&nt_query_dir)},
         {"NtQueryDirectoryFileEx", &g_nt_querydir_ex, reinterpret_cast<void*>(&nt_query_dir_ex)},
         {"NtGetNextThread", &g_ntgnt, reinterpret_cast<void*>(&nt_gnt)},
+        {"NtCreateEvent", &g_nt_create_event, reinterpret_cast<void*>(&nt_create_event)},
+        {"NtOpenEvent", &g_nt_open_event, reinterpret_cast<void*>(&nt_open_event)},
+        {"NtCreateMutant", &g_nt_create_mutant, reinterpret_cast<void*>(&nt_create_mutant)},
+        {"NtOpenMutant", &g_nt_open_mutant, reinterpret_cast<void*>(&nt_open_mutant)},
+        {"NtCreateSection", &g_nt_create_section, reinterpret_cast<void*>(&nt_create_section)},
     };
     count = sizeof(kTargets) / sizeof(kTargets[0]);
     return kTargets;
@@ -3173,6 +3305,84 @@ void filter_modules(void* info, uint32_t len, uintptr_t hidden) {
         ++out;
     }
     header->number_of_modules = static_cast<uint32_t>(out);
+}
+
+namespace {
+
+// SYSTEM_PROCESS_INFORMATION x64 field offsets up to the thread array.
+constexpr uint32_t SPI_HEADER_SIZE = 0x100;
+constexpr uint32_t SPI_NEXT_OFFSET = 0x00;
+constexpr uint32_t SPI_IMAGE_NAME_OFFSET = 0x38;
+constexpr uint32_t SPI_PID_OFFSET = 0x50;
+
+bool spi_is_hidden(const uint8_t* entry, uint32_t own_pid) {
+    uint64_t pid = 0;
+    std::memcpy(&pid, entry + SPI_PID_OFFSET, sizeof(pid));
+    if (static_cast<uint32_t>(pid) == own_pid) return false;
+    uint16_t name_len = 0;
+    std::memcpy(&name_len, entry + SPI_IMAGE_NAME_OFFSET, sizeof(name_len));
+    uint64_t name_ptr = 0;
+    std::memcpy(&name_ptr, entry + SPI_IMAGE_NAME_OFFSET + 8, sizeof(name_ptr));
+    if (name_len < 2 || name_ptr == 0) return false;
+    const size_t chars = name_len / sizeof(wchar_t);
+    if (chars != 20) return false;
+    const wchar_t* name = reinterpret_cast<const wchar_t*>(static_cast<uintptr_t>(name_ptr));
+    static constexpr wchar_t kTarget[] = L"RobloxPlayerBeta.exe";
+    return _wcsnicmp(name, kTarget, chars) == 0;
+}
+
+} // namespace
+
+uint32_t filter_process_information(void* info, uint32_t len, uint32_t own_pid) {
+    if (!info || len < SPI_HEADER_SIZE) return len;
+    auto* base = static_cast<uint8_t*>(info);
+    uint32_t used = len;
+    uint32_t read_off = 0;
+    uint32_t write_off = 0;
+    uint32_t prev_write_off = 0;
+    bool have_prev = false;
+    while (read_off + SPI_HEADER_SIZE <= used) {
+        uint8_t* entry = base + read_off;
+        uint32_t next = 0;
+        std::memcpy(&next, entry + SPI_NEXT_OFFSET, sizeof(next));
+        if (next != 0 && (next < SPI_HEADER_SIZE || next > used - read_off)) break;
+        const uint32_t block_size = next != 0 ? next : (used - read_off);
+        if (spi_is_hidden(entry, own_pid)) {
+            if (next == 0) break;
+            read_off += block_size;
+            continue;
+        }
+        if (write_off != read_off) {
+            std::memmove(base + write_off, entry, block_size);
+        }
+        if (have_prev) {
+            const uint32_t link = write_off - prev_write_off;
+            std::memcpy(base + prev_write_off + SPI_NEXT_OFFSET, &link, sizeof(link));
+        }
+        prev_write_off = write_off;
+        have_prev = true;
+        write_off += block_size;
+        if (next == 0) break;
+        read_off += block_size;
+    }
+    if (!have_prev) return used;
+    // The last surviving entry terminates the list whether or not the original
+    // tail was dropped.
+    const uint32_t tail = 0;
+    std::memcpy(base + prev_write_off + SPI_NEXT_OFFSET, &tail, sizeof(tail));
+    return write_off;
+}
+
+bool is_singleton_name_a_test(const char* name) {
+    return is_singleton_name_a(name);
+}
+
+bool is_singleton_name_w_test(const wchar_t* name) {
+    return is_singleton_name_w(name);
+}
+
+const wchar_t* isolate_object_name_w_test(const wchar_t* name, wchar_t (&out)[MAX_PATH]) {
+    return isolate_name_w(name, out);
 }
 
 bool is_self_module_name_a(const char* name) {
@@ -3531,6 +3741,16 @@ bool hook(const char* name, void* real, void** out) {
         {"OpenMutexW", g_open_mtx_w, reinterpret_cast<void*>(&open_mtx_w)},
         {"OpenFileMappingA", g_open_map_a, reinterpret_cast<void*>(&open_map_a)},
         {"OpenFileMappingW", g_open_map_w, reinterpret_cast<void*>(&open_map_w)},
+        {"NtCreateEvent", g_nt_create_event, reinterpret_cast<void*>(&nt_create_event)},
+        {"ZwCreateEvent", g_nt_create_event, reinterpret_cast<void*>(&nt_create_event)},
+        {"NtOpenEvent", g_nt_open_event, reinterpret_cast<void*>(&nt_open_event)},
+        {"ZwOpenEvent", g_nt_open_event, reinterpret_cast<void*>(&nt_open_event)},
+        {"NtCreateMutant", g_nt_create_mutant, reinterpret_cast<void*>(&nt_create_mutant)},
+        {"ZwCreateMutant", g_nt_create_mutant, reinterpret_cast<void*>(&nt_create_mutant)},
+        {"NtOpenMutant", g_nt_open_mutant, reinterpret_cast<void*>(&nt_open_mutant)},
+        {"ZwOpenMutant", g_nt_open_mutant, reinterpret_cast<void*>(&nt_open_mutant)},
+        {"NtCreateSection", g_nt_create_section, reinterpret_cast<void*>(&nt_create_section)},
+        {"ZwCreateSection", g_nt_create_section, reinterpret_cast<void*>(&nt_create_section)},
         {"FindWindowW", g_find_win_w, reinterpret_cast<void*>(&find_win_w)},
         {"FindWindowExW", g_find_win_exw, reinterpret_cast<void*>(&find_win_exw)},
         {"FindWindowA", g_find_win_a, reinterpret_cast<void*>(&find_win_a)},
@@ -3729,6 +3949,16 @@ uintptr_t wrapper_for(const char* symbol) {
         {"OpenMutexW", reinterpret_cast<void*>(&open_mtx_w)},
         {"OpenFileMappingA", reinterpret_cast<void*>(&open_map_a)},
         {"OpenFileMappingW", reinterpret_cast<void*>(&open_map_w)},
+        {"NtCreateEvent", reinterpret_cast<void*>(&nt_create_event)},
+        {"ZwCreateEvent", reinterpret_cast<void*>(&nt_create_event)},
+        {"NtOpenEvent", reinterpret_cast<void*>(&nt_open_event)},
+        {"ZwOpenEvent", reinterpret_cast<void*>(&nt_open_event)},
+        {"NtCreateMutant", reinterpret_cast<void*>(&nt_create_mutant)},
+        {"ZwCreateMutant", reinterpret_cast<void*>(&nt_create_mutant)},
+        {"NtOpenMutant", reinterpret_cast<void*>(&nt_open_mutant)},
+        {"ZwOpenMutant", reinterpret_cast<void*>(&nt_open_mutant)},
+        {"NtCreateSection", reinterpret_cast<void*>(&nt_create_section)},
+        {"ZwCreateSection", reinterpret_cast<void*>(&nt_create_section)},
         {"FindWindowW", reinterpret_cast<void*>(&find_win_w)},
         {"FindWindowExW", reinterpret_cast<void*>(&find_win_exw)},
         {"FindWindowA", reinterpret_cast<void*>(&find_win_a)},

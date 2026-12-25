@@ -264,7 +264,8 @@ compiled defaults  <  HKCU\Software\Emu4080  <  emu.ini  <  EMU_* environment va
 | `debug_console` | `false` | Opens the live debug console and violation checker (`R` refresh, `S` save status, `Q` close). |
 | `stealth` | `true` | Enables PE/PEB hiding, foreign debug-register scrub, module/thread/stack/section hiding and zero-trace diagnostics. |
 | `iat_clean` | `true` | Keeps sensitive IAT slots (`VirtualQuery`, `GetThreadContext`, etc.) pointing to their original system DLLs. |
-| `multi_instance` | `true` | Isolates `ROBLOX_singleton*` mutex/event objects and hides other client windows/processes. |
+| `multi_instance` | `true` | Isolates `ROBLOX_singleton*` mutex/event/section objects at both kernel32 and ntdll level, hides other client windows/processes and filters them from `NtQuerySystemInformation(SystemProcessInformation)`. |
+| `multi_instance_seed` | `false` | Salt the HWID/ID seed with the process id so concurrent clients derive distinct device fingerprints (requires `multi_instance`; the persisted `ProfileSeed` stays unsalted). |
 | `win_crash_dialog` | `false` | Lets Windows show its own crash dialog on a fault; `false` fails silently. |
 | `tls_enable` | `true` | Enables TLS callback handling. |
 | `violation_enable` | `true` | Enables the violation monitor. |
@@ -387,6 +388,11 @@ In `multi_instance` mode:
 - Windows owned by other `RobloxPlayerBeta.exe` processes are filtered from `EnumWindows`, `EnumChildWindows`, `EnumThreadWindows`, `EnumDesktopWindows`, `GetWindow` (`GW_HWNDNEXT`/`GW_HWNDPREV`), `GetTopWindow`, `GetForegroundWindow` and `GetShellWindow`.
 - Titles and class names are blanked through `GetWindowText(A/W)`, `GetWindowTextLength(A/W)`, `InternalGetWindowText`, `GetClassName(A/W)` and `RealGetWindowClass(A/W)`.
 - `NtOpenProcess` hides other `RobloxPlayerBeta.exe` processes.
+- `NtQuerySystemInformation(SystemProcessInformation)` (class 5) drops other `RobloxPlayerBeta.exe` entries in place and relinks the `NextEntryOffset` chain.
+- Singleton object names are scoped with a `_<pid>` suffix on `CreateEvent*`/`OpenEvent*`/`CreateMutex*`/`OpenMutex*`/`CreateFileMapping*`/`OpenFileMapping*` and on the ntdll calls `NtCreateEvent`/`NtOpenEvent`/`NtCreateMutant`/`NtOpenMutant`/`NtCreateSection`. The suffix is applied once: the ntdll wrapper skips names that already carry the current process id.
+- Only `ROBLOX_singleton*`, `robloxStartedEvent`, `RBXMAINWND-*` and `.mtx`/`.shm` names that also contain `roblox` are scoped; unrelated objects keep their names.
+- Diagnostics are written per instance (`boot.<pid>.log`, `detlog.<pid>.jsonl`, `emu_status.<pid>.txt`, `%TEMP%\emu_boot.<pid>.log`) so concurrent clients do not overwrite each other. Single-instance mode keeps the unsuffixed file names.
+- With `multi_instance_seed = true`, each process salts the active HWID/ID seed with its pid (`instance_seed`); two concurrent clients do not present identical device fingerprints. The persisted profile seed stays the unsalted base.
 
 ### Native Handle and Memory Guards
 

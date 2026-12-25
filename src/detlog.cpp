@@ -202,12 +202,8 @@ void write_all(HANDLE h, const char* data, size_t len) {
 
 bool log_path(const Globals& g, size_t index, wchar_t (&out)[MAX_PATH]) {
     if (g.dir_len == 0 || g.dir_len >= MAX_PATH - 20) return false;
-    if (index == 0) {
-        swprintf_s(out, L"%.*s\\detlog.jsonl", static_cast<int>(g.dir_len), g.dir);
-    } else {
-        swprintf_s(out, L"%.*s\\detlog.%zu.jsonl", static_cast<int>(g.dir_len), g.dir, index);
-    }
-    return true;
+    return diagnostics_path(g.dir, g.dir_len, L"detlog", index, L"jsonl", config::multi_instance(),
+                            static_cast<uint32_t>(GetCurrentProcessId()), out);
 }
 
 void rotate_files(const Globals& g) {
@@ -264,16 +260,19 @@ void emit_json(Globals& g, const DetEvent& ev, uint64_t ms) {
 
 void write_trace_impl(const wchar_t* dir, size_t dir_len, const char* text) {
     if (!dir || dir_len == 0 || !text) return;
+    const bool multi = config::multi_instance();
+    const uint32_t pid = static_cast<uint32_t>(GetCurrentProcessId());
     wchar_t path[MAX_PATH]{};
-    swprintf_s(path, L"%.*s\\boot.log", static_cast<int>(dir_len), dir);
+    if (!diagnostics_path(dir, dir_len, L"boot", 0, L"log", multi, pid, path)) return;
     HANDLE h = create_append(path);
     if (!h || h == INVALID_HANDLE_VALUE) return;
     LARGE_INTEGER sz{};
     if (GetFileSizeEx(h, &sz) && static_cast<uint64_t>(sz.QuadPart) > K_BOOT_LIMIT) {
         CloseHandle(h);
         wchar_t bak[MAX_PATH]{};
-        swprintf_s(bak, L"%.*s\\boot.1.log", static_cast<int>(dir_len), dir);
-        MoveFileExW(path, bak, MOVEFILE_REPLACE_EXISTING);
+        if (diagnostics_path(dir, dir_len, L"boot", 1, L"log", multi, pid, bak)) {
+            MoveFileExW(path, bak, MOVEFILE_REPLACE_EXISTING);
+        }
         h = create_append(path);
         if (!h || h == INVALID_HANDLE_VALUE) return;
     }
@@ -290,7 +289,10 @@ void write_temp_trace(const char* text) {
     while (len > 0 && buf[len - 1] == L'\\')
         --len;
     wchar_t path[MAX_PATH]{};
-    swprintf_s(path, L"%.*s\\emu_boot.log", static_cast<int>(len), buf);
+    if (!diagnostics_path(buf, len, L"emu_boot", 0, L"log", config::multi_instance(),
+                          static_cast<uint32_t>(GetCurrentProcessId()), path)) {
+        return;
+    }
     HANDLE h = create_append(path);
     if (!h || h == INVALID_HANDLE_VALUE) return;
     write_all(h, text, std::strlen(text));
@@ -650,17 +652,19 @@ void write_status(const char* stage, uint32_t code, const char* detail) {
     if (!config::status_file()) return;
 
     wchar_t path[MAX_PATH]{};
+    const bool multi = config::multi_instance();
+    const uint32_t pid = static_cast<uint32_t>(GetCurrentProcessId());
     size_t dlen = 0;
     const wchar_t* d = state::dir(dlen);
     if (d && dlen > 0) {
-        swprintf_s(path, L"%.*s\\emu_status.txt", static_cast<int>(dlen), d);
+        if (!diagnostics_path(d, dlen, L"emu_status", 0, L"txt", multi, pid, path)) return;
     } else {
         wchar_t tmp[MAX_PATH]{};
         DWORD tlen = GetTempPathW(MAX_PATH, tmp);
         if (tlen == 0 || tlen >= MAX_PATH) return;
         while (tlen > 0 && tmp[tlen - 1] == L'\\')
             --tlen;
-        swprintf_s(path, L"%.*s\\emu_status.txt", static_cast<int>(tlen), tmp);
+        if (!diagnostics_path(tmp, tlen, L"emu_status", 0, L"txt", multi, pid, path)) return;
     }
 
     HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
@@ -674,6 +678,38 @@ void write_status(const char* stage, uint32_t code, const char* detail) {
         write_all(h, buf, len);
     }
     CloseHandle(h);
+}
+
+bool diagnostics_path(const wchar_t* dir, size_t dir_len, const wchar_t* stem, size_t index, const wchar_t* ext,
+                      bool multi, uint32_t pid, wchar_t (&out)[260]) {
+    constexpr size_t K_CAP = 260;
+    if (!dir || !stem || !ext) return false;
+    while (dir_len > 0 && dir[dir_len - 1] == L'\\')
+        --dir_len;
+    if (dir_len == 0 || dir_len >= K_CAP) return false;
+    out[0] = L'\0';
+    int n = 0;
+    if (multi) {
+        if (index == 0) {
+            n = _snwprintf_s(out, K_CAP, _TRUNCATE, L"%.*s\\%s.%lu.%s", static_cast<int>(dir_len), dir, stem,
+                             static_cast<unsigned long>(pid), ext);
+        } else {
+            n = _snwprintf_s(out, K_CAP, _TRUNCATE, L"%.*s\\%s.%lu.%zu.%s", static_cast<int>(dir_len), dir, stem,
+                             static_cast<unsigned long>(pid), index, ext);
+        }
+    } else {
+        if (index == 0) {
+            n = _snwprintf_s(out, K_CAP, _TRUNCATE, L"%.*s\\%s.%s", static_cast<int>(dir_len), dir, stem, ext);
+        } else {
+            n = _snwprintf_s(out, K_CAP, _TRUNCATE, L"%.*s\\%s.%zu.%s", static_cast<int>(dir_len), dir, stem, index,
+                             ext);
+        }
+    }
+    if (n <= 0 || static_cast<size_t>(n) >= K_CAP) {
+        out[0] = L'\0';
+        return false;
+    }
+    return true;
 }
 
 int status_text(char* out, size_t cap) {
@@ -1280,7 +1316,7 @@ DWORD WINAPI console_thread(LPVOID) {
                         if (ch == L's' || ch == L'S' || vk == 'S') {
                             if (config::status_file()) {
                                 write_status("OK", 0, "manual snapshot");
-                                notice = "Saved emu_status.txt.";
+                                notice = "Saved status snapshot.";
                             } else {
                                 notice = config::stealth() ? "Status file disabled in stealth." : "Status file disabled.";
                             }

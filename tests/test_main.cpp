@@ -1555,6 +1555,170 @@ void test_telemetry_abi() {
     ++g_pass;
 }
 
+void spi_write_entry(uint8_t* buf, size_t off, uint32_t next, uint64_t pid, const wchar_t* name) {
+    std::memset(buf + off, 0, 0x100);
+    std::memcpy(buf + off, &next, sizeof(next));
+    const uint16_t bytes = static_cast<uint16_t>(std::wcslen(name) * sizeof(wchar_t));
+    std::memcpy(buf + off + 0x38, &bytes, sizeof(bytes));
+    const uint64_t ptr = reinterpret_cast<uint64_t>(name);
+    std::memcpy(buf + off + 0x40, &ptr, sizeof(ptr));
+    std::memcpy(buf + off + 0x50, &pid, sizeof(pid));
+}
+
+uint64_t spi_read_pid(const uint8_t* buf, size_t off) {
+    uint64_t pid = 0;
+    std::memcpy(&pid, buf + off + 0x50, sizeof(pid));
+    return pid;
+}
+
+uint32_t spi_read_next(const uint8_t* buf, size_t off) {
+    uint32_t next = 0;
+    std::memcpy(&next, buf + off, sizeof(next));
+    return next;
+}
+
+void test_multi_instance() {
+    const wchar_t* kExplorer = L"explorer.exe";
+    const wchar_t* kRoblox = L"RobloxPlayerBeta.exe";
+    const wchar_t* kNotepad = L"notepad.exe";
+
+    // NtQSI class 5: drop other RobloxPlayerBeta.exe entries, keep own pid and
+    // unrelated processes, relink NextEntryOffset across the removed holes.
+    {
+        alignas(8) uint8_t buf[0x800]{};
+        spi_write_entry(buf, 0x000, 0x140, 100, kExplorer);
+        spi_write_entry(buf, 0x140, 0x120, 222, kRoblox);
+        spi_write_entry(buf, 0x260, 0x180, 1111, kRoblox);
+        spi_write_entry(buf, 0x3E0, 0x100, 333, kRoblox);
+        spi_write_entry(buf, 0x4E0, 0x000, 444, kNotepad);
+        const uint32_t kept = probes::filter_process_information(buf, 0x5E0, 1111);
+        CHECK(kept == 0x3C0);
+        CHECK(spi_read_pid(buf, 0x000) == 100);
+        CHECK(spi_read_pid(buf, 0x140) == 1111);
+        CHECK(spi_read_pid(buf, 0x2C0) == 444);
+        CHECK(spi_read_next(buf, 0x000) == 0x140);
+        CHECK(spi_read_next(buf, 0x140) == 0x180);
+        CHECK(spi_read_next(buf, 0x2C0) == 0);
+    }
+    // Hidden first entry: compaction moves the survivor to the buffer head.
+    {
+        alignas(8) uint8_t buf[0x400]{};
+        spi_write_entry(buf, 0x000, 0x100, 222, kRoblox);
+        spi_write_entry(buf, 0x100, 0x000, 1111, kRoblox);
+        const uint32_t kept = probes::filter_process_information(buf, 0x220, 1111);
+        CHECK(kept == 0x120);
+        CHECK(spi_read_pid(buf, 0x000) == 1111);
+        CHECK(spi_read_next(buf, 0x000) == 0);
+    }
+    // Hidden tail: the surviving entry must terminate the list.
+    {
+        alignas(8) uint8_t buf[0x400]{};
+        spi_write_entry(buf, 0x000, 0x120, 1111, kRoblox);
+        spi_write_entry(buf, 0x120, 0x000, 333, kRoblox);
+        const uint32_t kept = probes::filter_process_information(buf, 0x240, 1111);
+        CHECK(kept == 0x120);
+        CHECK(spi_read_pid(buf, 0x000) == 1111);
+        CHECK(spi_read_next(buf, 0x000) == 0);
+    }
+    // Only entry hidden: the buffer is left intact rather than emptied.
+    {
+        alignas(8) uint8_t buf[0x200]{};
+        spi_write_entry(buf, 0x000, 0x000, 333, kRoblox);
+        const uint32_t kept = probes::filter_process_information(buf, 0x100, 1111);
+        CHECK(kept == 0x100);
+        CHECK(spi_read_pid(buf, 0x000) == 333);
+    }
+
+    // Singleton matching is scoped to Roblox naming, not every .mtx/.shm object.
+    CHECK(probes::is_singleton_name_w_test(L"ROBLOX_singletonMutex"));
+    CHECK(probes::is_singleton_name_w_test(L"robloxStartedEvent"));
+    CHECK(probes::is_singleton_name_w_test(L"RBXMAINWND-123"));
+    CHECK(probes::is_singleton_name_w_test(L"Roblox_shm.shm"));
+    CHECK(!probes::is_singleton_name_w_test(L"Global\\SomeApp.mtx"));
+    CHECK(!probes::is_singleton_name_w_test(L"other.shm"));
+    CHECK(probes::is_singleton_name_a_test("ROBLOX_singletonMutex"));
+    CHECK(probes::is_singleton_name_a_test("robLox_shm.SHM"));
+    CHECK(!probes::is_singleton_name_a_test("SomeApp.mtx"));
+    CHECK(!probes::is_singleton_name_a_test("data.shm"));
+
+    // Name scoping is idempotent: a name that already carries our pid suffix
+    // comes back untouched, so the kernel32 -> ntdll pass never doubles it.
+    {
+        const wchar_t* raw = L"ROBLOX_singletonMutex";
+        wchar_t first[MAX_PATH]{};
+        const wchar_t* scoped = probes::isolate_object_name_w_test(raw, first);
+        CHECK(scoped == first);
+        char expect[96]{};
+        std::snprintf(expect, sizeof(expect), "_%lu", static_cast<unsigned long>(GetCurrentProcessId()));
+        const size_t expect_len = std::strlen(expect);
+        const size_t slen = std::wcslen(first);
+        CHECK(slen > expect_len);
+        for (size_t i = 0; i < expect_len; ++i) {
+            CHECK(static_cast<char>(first[slen - expect_len + i]) == expect[i]);
+        }
+        wchar_t second[MAX_PATH]{};
+        const wchar_t* again = probes::isolate_object_name_w_test(first, second);
+        CHECK(again == first);
+        CHECK(std::wcscmp(first, L"ROBLOX_singletonMutex") != 0);
+
+        wchar_t untouched[MAX_PATH]{};
+        const wchar_t* plain = L"Global\\SomeApp.mtx";
+        const wchar_t* kept = probes::isolate_object_name_w_test(plain, untouched);
+        CHECK(kept == plain);
+        CHECK(untouched[0] == L'\0');
+    }
+
+    // Per-instance seed salt: deterministic in (base, pid), distinct across pids.
+    {
+        const uint32_t base = 0x12345678u;
+        const uint32_t a1 = hwid::instance_seed(base, 100);
+        const uint32_t a2 = hwid::instance_seed(base, 100);
+        const uint32_t b1 = hwid::instance_seed(base, 101);
+        CHECK(a1 == a2 && a1 != b1 && a1 != base && a1 != 0);
+        CHECK(hwid::active_seed(base) == base);
+        uint32_t salt_mask = 0;
+        const orion::emu_api::FlagInfo* ft = config::flag_table();
+        for (size_t i = 0; i < config::flag_count(); ++i) {
+            if (std::strcmp(ft[i].name, "multi_instance_seed") == 0) salt_mask = ft[i].mask;
+        }
+        CHECK(salt_mask != 0);
+        const bool was_off = !config::flag_get(salt_mask);
+        config::flag_assign(salt_mask, true);
+        const uint32_t salted = hwid::active_seed(base);
+        config::flag_assign(salt_mask, false);
+        const uint32_t unsalted = hwid::active_seed(base);
+        CHECK(was_off);
+        CHECK(unsalted == base);
+        if (config::multi_instance()) {
+            CHECK(salted == hwid::instance_seed(base, static_cast<uint32_t>(GetCurrentProcessId())));
+            CHECK(salted != base);
+        } else {
+            CHECK(salted == base);
+        }
+    }
+
+    // Per-PID diagnostics file names while multi_instance is active.
+    {
+        wchar_t path[MAX_PATH]{};
+        const wchar_t* dir = L"C:\\Games\\Roblox";
+        CHECK(detlog::diagnostics_path(dir, 15, L"boot", 0, L"log", false, 4321, path));
+        CHECK(std::wcscmp(path, L"C:\\Games\\Roblox\\boot.log") == 0);
+        CHECK(detlog::diagnostics_path(dir, 15, L"boot", 0, L"log", true, 4321, path));
+        CHECK(std::wcscmp(path, L"C:\\Games\\Roblox\\boot.4321.log") == 0);
+        CHECK(detlog::diagnostics_path(dir, 15, L"boot", 1, L"log", true, 4321, path));
+        CHECK(std::wcscmp(path, L"C:\\Games\\Roblox\\boot.4321.1.log") == 0);
+        CHECK(detlog::diagnostics_path(dir, 15, L"detlog", 2, L"jsonl", false, 4321, path));
+        CHECK(std::wcscmp(path, L"C:\\Games\\Roblox\\detlog.2.jsonl") == 0);
+        CHECK(detlog::diagnostics_path(dir, 15, L"detlog", 2, L"jsonl", true, 4321, path));
+        CHECK(std::wcscmp(path, L"C:\\Games\\Roblox\\detlog.4321.2.jsonl") == 0);
+        CHECK(detlog::diagnostics_path(L"C:\\Games\\Roblox\\", 16, L"emu_status", 0, L"txt", true, 7, path));
+        CHECK(std::wcscmp(path, L"C:\\Games\\Roblox\\emu_status.7.txt") == 0);
+        CHECK(!detlog::diagnostics_path(nullptr, 0, L"boot", 0, L"log", true, 7, path));
+        CHECK(!detlog::diagnostics_path(dir, 0, L"boot", 0, L"log", true, 7, path));
+    }
+    ++g_pass;
+}
+
 } // namespace
 
 void test_p2_hardening();
@@ -1566,6 +1730,7 @@ int main() {
     test_hwid_surfaces();
     test_hooks();
     test_probes();
+    test_multi_instance();
     test_raw_syscall_guard();
     test_dir_layouts();
     test_services();

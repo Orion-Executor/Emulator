@@ -145,6 +145,7 @@ constexpr wchar_t PROFILE_REG_PATH[] = L"Software\\Emu4080";
 constexpr wchar_t PROFILE_SEED_VALUE[] = L"ProfileSeed";
 
 std::atomic<uint8_t> g_seed_mode{0};
+std::atomic<bool> g_seed_instanced{false};
 constexpr uint8_t SEED_OFF = 0;
 constexpr uint8_t SEED_EXPLICIT = 1;
 constexpr uint8_t SEED_ROTATE = 2;
@@ -1872,22 +1873,36 @@ uint32_t derive_seed(const uint8_t* tag, size_t tag_len, const uint8_t* material
     return folded == 0 ? 0x9E3779B9u : folded;
 }
 
+uint32_t instance_seed(uint32_t base, uint32_t pid) {
+    static constexpr uint8_t tag[] = "emu-4080-instance-seed-v1";
+    uint8_t material[8]{};
+    std::memcpy(material, &base, sizeof(base));
+    std::memcpy(material + 4, &pid, sizeof(pid));
+    return derive_seed(tag, sizeof(tag) - 1, material, sizeof(material));
+}
+
+uint32_t active_seed(uint32_t base) {
+    if (!config::multi_instance() || !config::multi_instance_seed()) return base;
+    return instance_seed(base, static_cast<uint32_t>(GetCurrentProcessId()));
+}
+
 bool store_profile_seed(uint32_t value) {
     return write_profile_seed(value);
 }
 
 const char* seed_mode() {
+    const bool inst = g_seed_instanced.load(std::memory_order_acquire);
     switch (g_seed_mode.load(std::memory_order_acquire)) {
     case SEED_EXPLICIT:
-        return "explicit";
+        return inst ? "explicit+inst" : "explicit";
     case SEED_ROTATE:
-        return "rotate";
+        return inst ? "rotate+inst" : "rotate";
     case SEED_PERSISTED:
-        return "persisted";
+        return inst ? "persisted+inst" : "persisted";
     case SEED_STABLE:
-        return "stable";
+        return inst ? "stable+inst" : "stable";
     case SEED_FALLBACK:
-        return "fallback";
+        return inst ? "fallback+inst" : "fallback";
     default:
         return "off";
     }
@@ -1895,41 +1910,45 @@ const char* seed_mode() {
 
 bool seed() {
     g_seed_mode.store(SEED_OFF, std::memory_order_release);
+    g_seed_instanced.store(false, std::memory_order_release);
     if (!config::rand_hwid() && !config::rand_id()) return true;
+    // Instance salt applies to the active in-memory seed only; the persisted
+    // profile seed stays the unsalted base so a later launch without the flag
+    // returns to the same coherent fingerprint.
+    auto apply = [](uint8_t mode, uint32_t base, bool persist) {
+        const bool salted = config::multi_instance() && config::multi_instance_seed();
+        const uint32_t active = salted ? instance_seed(base, static_cast<uint32_t>(GetCurrentProcessId())) : base;
+        g_seed_mode.store(mode, std::memory_order_release);
+        g_seed_instanced.store(salted, std::memory_order_release);
+        state::set_seed(active);
+        if (persist) store_profile_seed(base);
+        return active;
+    };
     uint32_t val = 0;
     if (config::has_hwid_seed()) {
         val = config::hwid_seed();
-        g_seed_mode.store(SEED_EXPLICIT, std::memory_order_release);
-        state::set_seed(val);
-        store_profile_seed(val);
-        detlog::trace_fmt("seed explicit=0x%08X", val);
+        const uint32_t active = apply(SEED_EXPLICIT, val, true);
+        detlog::trace_fmt("seed explicit=0x%08X active=0x%08X", val, active);
         return true;
     }
     if (config::rotate_hwid() && rotating_seed(val)) {
-        g_seed_mode.store(SEED_ROTATE, std::memory_order_release);
-        state::set_seed(val);
-        store_profile_seed(val);
-        detlog::trace_fmt("seed rotate=0x%08X", val);
+        const uint32_t active = apply(SEED_ROTATE, val, true);
+        detlog::trace_fmt("seed rotate=0x%08X active=0x%08X", val, active);
         return true;
     }
     if (read_profile_seed(val)) {
-        g_seed_mode.store(SEED_PERSISTED, std::memory_order_release);
-        state::set_seed(val);
-        detlog::trace_fmt("seed persisted=0x%08X", val);
+        const uint32_t active = apply(SEED_PERSISTED, val, false);
+        detlog::trace_fmt("seed persisted=0x%08X active=0x%08X", val, active);
         return true;
     }
     if (stable_seed(val)) {
-        g_seed_mode.store(SEED_STABLE, std::memory_order_release);
-        state::set_seed(val);
-        store_profile_seed(val);
-        detlog::trace_fmt("seed stable=0x%08X", val);
+        const uint32_t active = apply(SEED_STABLE, val, true);
+        detlog::trace_fmt("seed stable=0x%08X active=0x%08X", val, active);
         return true;
     }
     if (rotating_seed(val)) {
-        g_seed_mode.store(SEED_FALLBACK, std::memory_order_release);
-        state::set_seed(val);
-        store_profile_seed(val);
-        detlog::trace_fmt("seed fallback=0x%08X", val);
+        const uint32_t active = apply(SEED_FALLBACK, val, true);
+        detlog::trace_fmt("seed fallback=0x%08X active=0x%08X", val, active);
         return true;
     }
     return false;

@@ -96,6 +96,17 @@ bool patch_transaction_selftest();
 bool dir_entry_layout_for(uint32_t cls, uint32_t& name_len_off, uint32_t& name_off);
 void filter_directory_raw(void* buffer, uint32_t& bytes, uint32_t cls);
 void filter_modules(void* info, uint32_t len, uintptr_t hidden);
+// Hides other RobloxPlayerBeta.exe entries from a SYSTEM_PROCESS_INFORMATION
+// (NtQuerySystemInformation class 5) linked list, in place. Returns the new
+// returned length; the list stays walkable from the buffer head.
+uint32_t filter_process_information(void* info, uint32_t len, uint32_t own_pid);
+// Multi-instance singleton object name isolation; test surface for the same
+// helpers the kernel32 and ntdll hooks use. isolate_object_name_w_test returns
+// `name` unchanged when no isolation applies or the `_<pid>` suffix is already
+// present, otherwise returns `out` holding the process-scoped name.
+bool is_singleton_name_a_test(const char* name);
+bool is_singleton_name_w_test(const wchar_t* name);
+const wchar_t* isolate_object_name_w_test(const wchar_t* name, wchar_t (&out)[MAX_PATH]);
 uintptr_t wrapper_for(const char* symbol);
 bool is_self_module_name_a(const char* name);
 bool is_self_module_name_w(const wchar_t* name);
