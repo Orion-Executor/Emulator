@@ -6,6 +6,33 @@ All notable changes for **2026-12-22** and **2026-12-23** are documented here.
 
 Baseline client: `0.751.0.7511602` (`version-c1f9d027352b4852`).
 
+### RakNet Read-Only Tap + Telemetry v3 (2026-12-25)
+
+- **Passive Winsock datagram tap**: hooked `WSASendTo`, `WSARecvFrom` and
+  `sendto`/`recvfrom` in the existing hook tables; wrappers forward all
+  arguments, result codes and last-error values untouched and only read caller
+  buffers after a successful send/valid completion. Overlapped operations are
+  tracked by `OVERLAPPED*` in a fixed 256-slot table and observed through
+  `GetQueuedCompletionStatus`, `GetOverlappedResult`, `GetOverlappedResultEx`,
+  `WSAGetOverlappedResult`, or a pass-through completion shim.
+- **RakNet parser**: classifies DATA/ACK/NACK/control datagrams, walks
+  encapsulated reliability headers (reliable, ordered, split), unwraps
+  `ID_TIMESTAMP`, and records app-id histogram counts plus a lock-free
+  128-entry recent event ring. Counters, histogram and ring are in
+  `include/raknet_tap.hpp` / `src/raknet_tap.cpp`; the watchdog logs a single
+  `tap:` summary trace after the first parsed app packet.
+- **Telemetry ABI v3**: `orion::emu_api` version bumped to 3, `Telemetry`
+  schema 6 appends `tap_*` summary fields, and `Api` appends `tap_recent` /
+  `tap_histogram`. `api_telemetry` now copies only the caller's size prefix so
+  older schema-5 modules keep reading valid leading fields.
+- **Tests**: synthetic parser coverage (timestamps, split frames, malformed
+  truncation, ring/histogram bounds, summary one-shot) plus portable loopback
+  integration through the real wrapped `WSASendTo`/`WSARecvFrom` and an
+  overlapped receive completed via wrapped `GetQueuedCompletionStatus`.
+  Native suite **28 passed, 0 failed**.
+- Live deploy: DEBUG and STEALTH both alive; `emu integrity monitored=97
+  mismatches=0` (five new IAT hook surfaces registered); `emu.ini` hash restored.
+
 ### Emulator Integrity Monitor (2026-12-25)
 
 - **Registration table for emulator-owned patches**: `probes::register_emu_patch`

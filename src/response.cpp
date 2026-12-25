@@ -2,6 +2,7 @@
 
 #include "detlog.hpp"
 #include "probes.hpp"
+#include "raknet_tap.hpp"
 #include "state.hpp"
 #include "violation.hpp"
 
@@ -86,6 +87,19 @@ bool service() {
     if (emu.mismatches != 0) {
         detlog::trace_fmt("response: emu integrity mismatch=%u repaired=%u monitored=%u", emu.mismatches, emu.repaired,
                           emu.monitored);
+    }
+    raknet_tap::Summary tap{};
+    if (raknet_tap::take_watchdog_summary(tap)) {
+        detlog::trace_fmt("tap: tx=%llu rx=%llu bytes=%llu/%llu data=%llu ack=%llu frames=%llu app=%llu top=0x%02X:%llu",
+                          static_cast<unsigned long long>(tap.send_datagrams),
+                          static_cast<unsigned long long>(tap.recv_datagrams),
+                          static_cast<unsigned long long>(tap.send_bytes),
+                          static_cast<unsigned long long>(tap.recv_bytes),
+                          static_cast<unsigned long long>(tap.data_datagrams),
+                          static_cast<unsigned long long>(tap.ack_datagrams),
+                          static_cast<unsigned long long>(tap.frames),
+                          static_cast<unsigned long long>(tap.app_packets), tap.top_app_id,
+                          static_cast<unsigned long long>(tap.top_app_count));
     }
     probes::service_dr_arming();
     if ((pending & 2u) != 0) probes::scan_raw_syscall_surveillance();

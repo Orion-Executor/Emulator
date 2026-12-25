@@ -5,6 +5,7 @@
 #include "module_trust.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
+#include "raknet_tap.hpp"
 #include "response.hpp"
 #include "state.hpp"
 #include "win.hpp"
@@ -18,6 +19,10 @@ namespace {
 // The console flag is the only one whose bit has a side effect that has to follow
 // the value immediately; every other live flag is read where it is used.
 constexpr const char* K_CONSOLE_FLAG = "debug_console";
+
+uint32_t clamp_u32(uint64_t v) {
+    return v > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
+}
 
 const orion::emu_api::FlagInfo* find_flag(const char* name) {
     const orion::emu_api::FlagInfo* table = config::flag_table();
@@ -71,10 +76,11 @@ const char* api_module_status() {
 }
 
 int api_telemetry(orion::emu_api::Telemetry* out) {
-    if (!out || out->size < sizeof(orion::emu_api::Telemetry)) return 0;
+    if (!out || out->size < 8) return 0;
+    const uint32_t caller_size = out->size;
     orion::emu_api::Telemetry t{};
-    t.size = sizeof(orion::emu_api::Telemetry);
-    t.schema = 5;
+    t.size = static_cast<uint32_t>(sizeof(orion::emu_api::Telemetry));
+    t.schema = 6;
     t.uptime_ms = detlog::boot_ms();
 
     detlog::Stats det{};
@@ -156,7 +162,28 @@ int api_telemetry(orion::emu_api::Telemetry* out) {
     t.peb_audit_checks = peb.checks;
     t.peb_audit_relinked = peb.relinked;
 
-    *out = t;
+    const raknet_tap::Stats tap = raknet_tap::stats();
+    t.tap_send_bytes = tap.send_bytes;
+    t.tap_recv_bytes = tap.recv_bytes;
+    t.tap_send_datagrams = clamp_u32(tap.send_datagrams);
+    t.tap_recv_datagrams = clamp_u32(tap.recv_datagrams);
+    t.tap_ack_datagrams = clamp_u32(tap.ack_datagrams);
+    t.tap_nak_datagrams = clamp_u32(tap.nak_datagrams);
+    t.tap_data_datagrams = clamp_u32(tap.data_datagrams);
+    t.tap_other_datagrams = clamp_u32(tap.other_datagrams);
+    t.tap_malformed_datagrams = clamp_u32(tap.malformed_datagrams);
+    t.tap_frames = clamp_u32(tap.frames);
+    t.tap_split_frames = clamp_u32(tap.split_frames);
+    t.tap_app_packets = clamp_u32(tap.app_packets);
+    t.tap_overlapped_completed = clamp_u32(tap.overlapped_completed);
+    t.tap_overlapped_skipped = clamp_u32(tap.overlapped_skipped);
+    t.tap_pending_overflows = clamp_u32(tap.pending_overflows);
+    t.tap_top_app_id = tap.top_app_id;
+    t.tap_top_app_count = clamp_u32(tap.top_app_count);
+
+    const uint32_t copy = caller_size < sizeof(t) ? caller_size : static_cast<uint32_t>(sizeof(t));
+    t.size = copy;
+    std::memcpy(out, &t, copy);
     return 1;
 }
 
@@ -210,6 +237,34 @@ uint32_t api_recent_events_filter(uint32_t source_mask, uint32_t kind, orion::em
     return n;
 }
 
+uint32_t api_tap_recent(orion::emu_api::TapEvent* out, uint32_t cap) {
+    if (!out || cap == 0) return 0;
+    if (cap > raknet_tap::RECENT_CAP) cap = raknet_tap::RECENT_CAP;
+    raknet_tap::Event evs[raknet_tap::RECENT_CAP]{};
+    const uint32_t n = raknet_tap::recent(evs, cap);
+    for (uint32_t i = 0; i < n; ++i) {
+        orion::emu_api::TapEvent& dst = out[i];
+        std::memset(&dst, 0, sizeof(dst));
+        dst.tick_ms = evs[i].tick_ms;
+        dst.seq = evs[i].seq;
+        dst.datagram_size = evs[i].datagram_size;
+        dst.datagram_seq = evs[i].datagram_seq;
+        dst.frame_index = evs[i].frame_index;
+        dst.app_len = evs[i].app_len;
+        dst.direction = evs[i].direction;
+        dst.flags = evs[i].flags;
+        dst.reliability = evs[i].reliability;
+        dst.app_id = evs[i].app_id;
+        dst.split = evs[i].split;
+    }
+    return n;
+}
+
+uint32_t api_tap_histogram(uint32_t* out, uint32_t cap) {
+    if (!out || cap == 0) return 0;
+    return raknet_tap::app_histogram(out, cap);
+}
+
 orion::emu_api::Api build_api() {
     orion::emu_api::Api table{};
     table.version = orion::emu_api::VERSION;
@@ -226,6 +281,8 @@ orion::emu_api::Api build_api() {
     table.telemetry = api_telemetry;
     table.recent_events = api_recent_events;
     table.recent_events_filter = api_recent_events_filter;
+    table.tap_recent = api_tap_recent;
+    table.tap_histogram = api_tap_histogram;
     return table;
 }
 

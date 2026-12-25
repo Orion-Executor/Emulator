@@ -6,6 +6,7 @@
 #include "image.hpp"
 #include "init.hpp"
 #include "profile.hpp"
+#include "raknet_tap.hpp"
 #include "resolver.hpp"
 #include "spoof.hpp"
 #include "state.hpp"
@@ -88,7 +89,14 @@ using ThreadTimesFn = BOOL(WINAPI*)(HANDLE, LPFILETIME, LPFILETIME, LPFILETIME, 
 using GetThreadCtxFn = BOOL(WINAPI*)(HANDLE, LPCONTEXT);
 using WsaSendToFn = int(WINAPI*)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const sockaddr*, int, LPWSAOVERLAPPED,
                                  LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+using WsaRecvFromFn = int(WINAPI*)(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, const sockaddr*, LPINT,
+                                   LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
 using SendToFn = int(WINAPI*)(SOCKET, const char*, int, int, const sockaddr*, int);
+using RecvFromFn = int(WINAPI*)(SOCKET, char*, int, int, const sockaddr*, int*);
+using GqcsFn = BOOL(WINAPI*)(HANDLE, LPDWORD, PULONG_PTR, LPOVERLAPPED*, DWORD);
+using GetOverlappedFn = BOOL(WINAPI*)(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
+using GetOverlappedExFn = BOOL(WINAPI*)(HANDLE, LPOVERLAPPED, LPDWORD, DWORD, BOOL);
+using WsaGetOverlappedFn = BOOL(WINAPI*)(SOCKET, LPWSAOVERLAPPED, LPDWORD, BOOL, LPDWORD);
 using NtQsiFn = NTSTATUS(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
 using NtQvmFn = NTSTATUS(WINAPI*)(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
 using NtPvmFn = NTSTATUS(WINAPI*)(HANDLE, PVOID*, PSIZE_T, ULONG, PULONG);
@@ -272,7 +280,13 @@ std::atomic<void*> g_local_time{nullptr};
 std::atomic<void*> g_thread_times{nullptr};
 std::atomic<void*> g_get_tctx{nullptr};
 std::atomic<void*> g_wsasendto{nullptr};
+std::atomic<void*> g_wsarecvfrom{nullptr};
 std::atomic<void*> g_sendto{nullptr};
+std::atomic<void*> g_recvfrom{nullptr};
+std::atomic<void*> g_gqcs{nullptr};
+std::atomic<void*> g_get_ov{nullptr};
+std::atomic<void*> g_get_ov_ex{nullptr};
+std::atomic<void*> g_wsa_get_ov{nullptr};
 std::atomic<void*> g_ntqsi{nullptr};
 std::atomic<void*> g_ntqvm{nullptr};
 std::atomic<void*> g_ntpvm{nullptr};
@@ -1864,15 +1878,294 @@ BOOL WINAPI get_thread_times(HANDLE thread, LPFILETIME creation, LPFILETIME exit
     return fn ? fn(thread, creation, exit_time, kernel, user) : FALSE;
 }
 
+// Passive RakNet tap state for overlapped Winsock datagram operations. The
+// table only holds buffer descriptors handed to us by the caller; completion
+// paths consume them and never modify the buffers or the caller's results.
+constexpr size_t TAP_PENDING_CAP = 256;
+constexpr DWORD TAP_PENDING_BUFS = 8;
+struct TapPendingOp {
+    const void* ov = nullptr;
+    WSABUF bufs[TAP_PENDING_BUFS]{};
+    DWORD buf_count = 0;
+    LPWSAOVERLAPPED_COMPLETION_ROUTINE comp = nullptr;
+    uint8_t direction = 0;
+    bool active = false;
+};
+TapPendingOp g_tap_pending[TAP_PENDING_CAP];
+SRWLOCK g_tap_pending_lock = SRWLOCK_INIT;
+
+DWORD tap_buf_total(const WSABUF* bufs, DWORD count) {
+    uint64_t total = 0;
+    if (!bufs) return 0;
+    for (DWORD i = 0; i < count; ++i) total += bufs[i].len;
+    return total > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<DWORD>(total);
+}
+
+void tap_wsabufs(uint8_t dir, const WSABUF* bufs, DWORD count, DWORD bytes, bool bytes_known) {
+    if (!bufs || count == 0) return;
+    uint64_t total = 0;
+    for (DWORD i = 0; i < count; ++i) total += bufs[i].len;
+    uint64_t limit = bytes_known ? bytes : total;
+    if (limit > total) limit = total;
+    if (limit == 0) return;
+    if (count == 1) {
+        if (!bufs[0].buf) return;
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(bufs[0].len, limit));
+        if (n != 0) raknet_tap::on_datagram(static_cast<raknet_tap::Direction>(dir), bufs[0].buf, n);
+        return;
+    }
+    uint8_t gather[4096]{};
+    size_t copied = 0;
+    for (DWORD i = 0; i < count && copied < sizeof(gather) && copied < limit; ++i) {
+        if (!bufs[i].buf || bufs[i].len == 0) continue;
+        size_t part = static_cast<size_t>(std::min<uint64_t>(bufs[i].len, limit - copied));
+        if (part > sizeof(gather) - copied) part = sizeof(gather) - copied;
+        std::memcpy(gather + copied, bufs[i].buf, part);
+        copied += part;
+    }
+    if (copied != 0) raknet_tap::on_datagram(static_cast<raknet_tap::Direction>(dir), gather, copied);
+}
+
+bool tap_pending_insert(const void* ov, uint8_t dir, const WSABUF* bufs, DWORD count,
+                        LPWSAOVERLAPPED_COMPLETION_ROUTINE comp) {
+    if (!ov || !bufs || count == 0 || count > TAP_PENDING_BUFS) {
+        if (ov) raknet_tap::note_overlapped_skipped();
+        return false;
+    }
+    AcquireSRWLockExclusive(&g_tap_pending_lock);
+    TapPendingOp* target = nullptr;
+    for (size_t i = 0; i < TAP_PENDING_CAP; ++i) {
+        if (g_tap_pending[i].active && g_tap_pending[i].ov == ov) {
+            target = &g_tap_pending[i];
+            break;
+        }
+    }
+    if (!target) {
+        for (size_t i = 0; i < TAP_PENDING_CAP; ++i) {
+            if (!g_tap_pending[i].active) {
+                target = &g_tap_pending[i];
+                break;
+            }
+        }
+    }
+    if (!target) {
+        ReleaseSRWLockExclusive(&g_tap_pending_lock);
+        raknet_tap::note_pending_overflow();
+        raknet_tap::note_overlapped_skipped();
+        return false;
+    }
+    target->ov = ov;
+    target->buf_count = count;
+    for (DWORD i = 0; i < count; ++i) target->bufs[i] = bufs[i];
+    target->comp = comp;
+    target->direction = dir;
+    target->active = true;
+    ReleaseSRWLockExclusive(&g_tap_pending_lock);
+    return true;
+}
+
+bool tap_pending_take(const void* ov, TapPendingOp& out) {
+    if (!ov) return false;
+    AcquireSRWLockExclusive(&g_tap_pending_lock);
+    for (size_t i = 0; i < TAP_PENDING_CAP; ++i) {
+        TapPendingOp& e = g_tap_pending[i];
+        if (!e.active || e.ov != ov) continue;
+        out = e;
+        e = {};
+        ReleaseSRWLockExclusive(&g_tap_pending_lock);
+        return true;
+    }
+    ReleaseSRWLockExclusive(&g_tap_pending_lock);
+    return false;
+}
+
+void tap_pending_finish(const void* ov, bool completed, DWORD bytes) {
+    TapPendingOp op{};
+    if (!tap_pending_take(ov, op)) return;
+    if (!completed) return;
+    tap_wsabufs(op.direction, op.bufs, op.buf_count, bytes, true);
+    raknet_tap::note_overlapped_completed();
+}
+
+void CALLBACK tap_completion_shim(DWORD err, DWORD bytes, LPWSAOVERLAPPED ov, DWORD flags) {
+    TapPendingOp op{};
+    const bool found = tap_pending_take(reinterpret_cast<const void*>(ov), op);
+    if (found && err == 0) {
+        tap_wsabufs(op.direction, op.bufs, op.buf_count, bytes, true);
+        raknet_tap::note_overlapped_completed();
+    }
+    if (found && op.comp) op.comp(err, bytes, ov, flags);
+}
+
+LPWSAOVERLAPPED_COMPLETION_ROUTINE tap_bind_overlapped(LPWSAOVERLAPPED ov, raknet_tap::Direction dir, LPWSABUF bufs,
+                                                       DWORD cnt, LPWSAOVERLAPPED_COMPLETION_ROUTINE comp,
+                                                       bool& tracked) {
+    tracked = false;
+    if (!ov) return comp;
+    tracked = tap_pending_insert(reinterpret_cast<const void*>(ov), static_cast<uint8_t>(dir), bufs, cnt, comp);
+    if (tracked && comp) return &tap_completion_shim;
+    return comp;
+}
+
+void tap_finish_overlapped(LPWSAOVERLAPPED ov, bool tracked, int ret, int wsa_err) {
+    if (!ov || !tracked) return;
+    if (ret != 0 && wsa_err != WSA_IO_PENDING) tap_pending_finish(reinterpret_cast<const void*>(ov), false, 0);
+}
+
 int WINAPI wsa_send_to(SOCKET s, LPWSABUF bufs, DWORD cnt, LPDWORD sent, DWORD flags, const sockaddr* to, int to_len,
                        LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE comp) {
     auto fn = reinterpret_cast<WsaSendToFn>(g_wsasendto.load(std::memory_order_acquire));
-    return fn ? fn(s, bufs, cnt, sent, flags, to, to_len, ov, comp) : -1;
+    if (!fn) return -1;
+    bool tracked = false;
+    const LPWSAOVERLAPPED_COMPLETION_ROUTINE use_comp =
+        tap_bind_overlapped(ov, raknet_tap::Direction::Send, bufs, cnt, comp, tracked);
+    const int r = fn(s, bufs, cnt, sent, flags, to, to_len, ov, use_comp);
+    const int err = WSAGetLastError();
+    if (ov) {
+        if (r == 0 && !comp) {
+            const DWORD bytes = (sent && *sent > 0) ? *sent : tap_buf_total(bufs, cnt);
+            if (tracked) {
+                tap_pending_finish(reinterpret_cast<const void*>(ov), true, bytes);
+            } else {
+                tap_wsabufs(static_cast<uint8_t>(raknet_tap::Direction::Send), bufs, cnt, bytes, true);
+            }
+        } else {
+            tap_finish_overlapped(ov, tracked, r, err);
+        }
+    } else if (r == 0) {
+        const DWORD bytes = (sent && *sent > 0) ? *sent : tap_buf_total(bufs, cnt);
+        tap_wsabufs(static_cast<uint8_t>(raknet_tap::Direction::Send), bufs, cnt, bytes, true);
+    }
+    WSASetLastError(err);
+    return r;
+}
+
+int WINAPI wsa_recv_from(SOCKET s, LPWSABUF bufs, DWORD cnt, LPDWORD recvd, LPDWORD flags, const sockaddr* from,
+                         LPINT from_len, LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE comp) {
+    auto fn = reinterpret_cast<WsaRecvFromFn>(g_wsarecvfrom.load(std::memory_order_acquire));
+    if (!fn) return -1;
+    bool tracked = false;
+    const LPWSAOVERLAPPED_COMPLETION_ROUTINE use_comp =
+        tap_bind_overlapped(ov, raknet_tap::Direction::Recv, bufs, cnt, comp, tracked);
+    const int r = fn(s, bufs, cnt, recvd, flags, from, from_len, ov, use_comp);
+    const int err = WSAGetLastError();
+    if (ov) {
+        if (r == 0 && !comp && recvd) {
+            if (tracked) {
+                tap_pending_finish(reinterpret_cast<const void*>(ov), true, *recvd);
+            } else {
+                tap_wsabufs(static_cast<uint8_t>(raknet_tap::Direction::Recv), bufs, cnt, *recvd, true);
+            }
+        } else {
+            tap_finish_overlapped(ov, tracked, r, err);
+        }
+    } else if (r == 0 && recvd) {
+        tap_wsabufs(static_cast<uint8_t>(raknet_tap::Direction::Recv), bufs, cnt, *recvd, true);
+    }
+    WSASetLastError(err);
+    return r;
 }
 
 int WINAPI send_to(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int to_len) {
     auto fn = reinterpret_cast<SendToFn>(g_sendto.load(std::memory_order_acquire));
-    return fn ? fn(s, buf, len, flags, to, to_len) : -1;
+    if (!fn) return -1;
+    const int r = fn(s, buf, len, flags, to, to_len);
+    const int err = WSAGetLastError();
+    if (r > 0 && buf && len > 0) {
+        const size_t n = static_cast<size_t>(std::min(r, len));
+        raknet_tap::on_datagram(raknet_tap::Direction::Send, buf, n);
+    }
+    WSASetLastError(err);
+    return r;
+}
+
+int WINAPI recv_from(SOCKET s, char* buf, int len, int flags, sockaddr* from, int* from_len) {
+    auto fn = reinterpret_cast<RecvFromFn>(g_recvfrom.load(std::memory_order_acquire));
+    if (!fn) return -1;
+    const int r = fn(s, buf, len, flags, from, from_len);
+    const int err = WSAGetLastError();
+    if (r > 0 && buf) {
+        const size_t n = static_cast<size_t>(std::min(r, len));
+        raknet_tap::on_datagram(raknet_tap::Direction::Recv, buf, n);
+    }
+    WSASetLastError(err);
+    return r;
+}
+
+BOOL WINAPI get_queued_completion(HANDLE port, LPDWORD bytes, PULONG_PTR key, LPOVERLAPPED* ov, DWORD timeout) {
+    auto fn = reinterpret_cast<GqcsFn>(g_gqcs.load(std::memory_order_acquire));
+    if (!fn) {
+        SetLastError(ERROR_INVALID_FUNCTION);
+        return FALSE;
+    }
+    const BOOL r = fn(port, bytes, key, ov, timeout);
+    const DWORD err = GetLastError();
+    if (ov && *ov) {
+        if (r) {
+            tap_pending_finish(reinterpret_cast<const void*>(*ov), true, bytes ? *bytes : 0);
+        } else if (err != WAIT_TIMEOUT) {
+            tap_pending_finish(reinterpret_cast<const void*>(*ov), false, 0);
+        }
+    }
+    SetLastError(err);
+    return r;
+}
+
+BOOL WINAPI get_overlapped(HANDLE file, LPOVERLAPPED ov, LPDWORD transferred, BOOL wait) {
+    auto fn = reinterpret_cast<GetOverlappedFn>(g_get_ov.load(std::memory_order_acquire));
+    if (!fn) {
+        SetLastError(ERROR_INVALID_FUNCTION);
+        return FALSE;
+    }
+    const BOOL r = fn(file, ov, transferred, wait);
+    const DWORD err = GetLastError();
+    if (ov) {
+        if (r) {
+            tap_pending_finish(reinterpret_cast<const void*>(ov), true, transferred ? *transferred : 0);
+        } else if (err != ERROR_IO_INCOMPLETE) {
+            tap_pending_finish(reinterpret_cast<const void*>(ov), false, 0);
+        }
+    }
+    SetLastError(err);
+    return r;
+}
+
+BOOL WINAPI get_overlapped_ex(HANDLE file, LPOVERLAPPED ov, LPDWORD transferred, DWORD timeout, BOOL alertable) {
+    auto fn = reinterpret_cast<GetOverlappedExFn>(g_get_ov_ex.load(std::memory_order_acquire));
+    if (!fn) {
+        SetLastError(ERROR_INVALID_FUNCTION);
+        return FALSE;
+    }
+    const BOOL r = fn(file, ov, transferred, timeout, alertable);
+    const DWORD err = GetLastError();
+    if (ov) {
+        if (r) {
+            tap_pending_finish(reinterpret_cast<const void*>(ov), true, transferred ? *transferred : 0);
+        } else if (err != ERROR_IO_INCOMPLETE && err != WAIT_TIMEOUT) {
+            tap_pending_finish(reinterpret_cast<const void*>(ov), false, 0);
+        }
+    }
+    SetLastError(err);
+    return r;
+}
+
+BOOL WINAPI wsa_get_overlapped(SOCKET s, LPWSAOVERLAPPED ov, LPDWORD transferred, BOOL wait, LPDWORD flags) {
+    auto fn = reinterpret_cast<WsaGetOverlappedFn>(g_wsa_get_ov.load(std::memory_order_acquire));
+    if (!fn) {
+        WSASetLastError(WSANOTINITIALISED);
+        return FALSE;
+    }
+    const BOOL r = fn(s, ov, transferred, wait, flags);
+    const int err = WSAGetLastError();
+    if (ov) {
+        if (r) {
+            tap_pending_finish(reinterpret_cast<const void*>(ov), true, transferred ? *transferred : 0);
+        } else if (err != WSA_IO_INCOMPLETE) {
+            tap_pending_finish(reinterpret_cast<const void*>(ov), false, 0);
+        }
+    }
+    WSASetLastError(err);
+    return r;
 }
 
 struct RtlProcessModuleInformation {
@@ -3891,8 +4184,14 @@ bool hook(const char* name, void* real, void** out) {
         {"GetThreadTimes", g_thread_times, reinterpret_cast<void*>(&get_thread_times)},
         {"GetThreadContext", g_get_tctx, reinterpret_cast<void*>(&get_thread_ctx)},
         {"WSASendTo", g_wsasendto, reinterpret_cast<void*>(&wsa_send_to)},
+        {"WSARecvFrom", g_wsarecvfrom, reinterpret_cast<void*>(&wsa_recv_from)},
         {"sendto", g_sendto, reinterpret_cast<void*>(&send_to)},
         {"#20", g_sendto, reinterpret_cast<void*>(&send_to)},
+        {"recvfrom", g_recvfrom, reinterpret_cast<void*>(&recv_from)},
+        {"GetQueuedCompletionStatus", g_gqcs, reinterpret_cast<void*>(&get_queued_completion)},
+        {"GetOverlappedResult", g_get_ov, reinterpret_cast<void*>(&get_overlapped)},
+        {"GetOverlappedResultEx", g_get_ov_ex, reinterpret_cast<void*>(&get_overlapped_ex)},
+        {"WSAGetOverlappedResult", g_wsa_get_ov, reinterpret_cast<void*>(&wsa_get_overlapped)},
         {"NtQuerySystemInformation", g_ntqsi, reinterpret_cast<void*>(&nt_qsi)},
         {"NtQueryVirtualMemory", g_ntqvm, reinterpret_cast<void*>(&nt_qvm)},
         {"NtProtectVirtualMemory", g_ntpvm, reinterpret_cast<void*>(&nt_pvm)},
@@ -4099,8 +4398,14 @@ uintptr_t wrapper_for(const char* symbol) {
         {"GetThreadTimes", reinterpret_cast<void*>(&get_thread_times)},
         {"GetThreadContext", reinterpret_cast<void*>(&get_thread_ctx)},
         {"WSASendTo", reinterpret_cast<void*>(&wsa_send_to)},
+        {"WSARecvFrom", reinterpret_cast<void*>(&wsa_recv_from)},
         {"sendto", reinterpret_cast<void*>(&send_to)},
         {"#20", reinterpret_cast<void*>(&send_to)},
+        {"recvfrom", reinterpret_cast<void*>(&recv_from)},
+        {"GetQueuedCompletionStatus", reinterpret_cast<void*>(&get_queued_completion)},
+        {"GetOverlappedResult", reinterpret_cast<void*>(&get_overlapped)},
+        {"GetOverlappedResultEx", reinterpret_cast<void*>(&get_overlapped_ex)},
+        {"WSAGetOverlappedResult", reinterpret_cast<void*>(&wsa_get_overlapped)},
         {"NtQuerySystemInformation", reinterpret_cast<void*>(&nt_qsi)},
         {"NtQueryVirtualMemory", reinterpret_cast<void*>(&nt_qvm)},
         {"NtProtectVirtualMemory", reinterpret_cast<void*>(&nt_pvm)},

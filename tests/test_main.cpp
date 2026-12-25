@@ -9,6 +9,7 @@
 #include "module_trust.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
+#include "raknet_tap.hpp"
 #include "resolver.hpp"
 #include "response.hpp"
 #include "services.hpp"
@@ -1543,6 +1544,120 @@ void test_emu_integrity() {
     ++g_pass;
 }
 
+size_t make_raknet_data(uint8_t* out, size_t cap, uint8_t flags, uint32_t dg_seq, uint8_t rel_byte,
+                        const uint8_t* body, size_t body_len) {
+    const uint8_t reliability = static_cast<uint8_t>((rel_byte >> 5) & 7u);
+    const bool reliable = reliability == 2 || reliability == 3 || reliability == 4 || reliability == 6 ||
+                          reliability == 7;
+    const bool ordered = reliability == 1 || reliability == 3 || reliability == 4 || reliability == 7;
+    const bool split = (rel_byte & 0x10u) != 0;
+    const size_t header = 4 + 3 + (reliable ? 3 : 0) + (ordered ? 4 : 0) + (split ? 10 : 0);
+    const size_t total = header + body_len;
+    if (!out || total > cap) return 0;
+    std::memset(out, 0, total);
+    out[0] = flags;
+    out[1] = static_cast<uint8_t>(dg_seq & 0xFF);
+    out[2] = static_cast<uint8_t>((dg_seq >> 8) & 0xFF);
+    out[3] = static_cast<uint8_t>((dg_seq >> 16) & 0xFF);
+    out[4] = rel_byte;
+    const uint32_t bits = static_cast<uint32_t>(body_len * 8);
+    out[5] = static_cast<uint8_t>((bits >> 8) & 0xFF);
+    out[6] = static_cast<uint8_t>(bits & 0xFF);
+    if (body_len != 0) std::memcpy(out + header, body, body_len);
+    return total;
+}
+
+void test_raknet_tap() {
+    raknet_tap::reset();
+    raknet_tap::Stats s0 = raknet_tap::stats();
+    CHECK(s0.send_datagrams == 0 && s0.recv_datagrams == 0 && s0.app_packets == 0);
+    CHECK(s0.top_app_id == 0xFFFFFFFFu && s0.top_app_count == 0);
+
+    // Reliable-ordered DATA frame carrying app id 0x83.
+    uint8_t buf[256]{};
+    const uint8_t body1[] = {0x83, 0x11, 0x22, 0x33, 0x44};
+    const size_t n1 = make_raknet_data(buf, sizeof(buf), 0x80, 0x010203, 0x60, body1, sizeof(body1));
+    CHECK(n1 == 19);
+    raknet_tap::on_datagram(raknet_tap::Direction::Send, buf, n1);
+    raknet_tap::Stats s1 = raknet_tap::stats();
+    CHECK(s1.send_datagrams == 1 && s1.recv_datagrams == 0);
+    CHECK(s1.send_bytes == n1 && s1.recv_bytes == 0);
+    CHECK(s1.data_datagrams == 1 && s1.frames == 1 && s1.app_packets == 1);
+    CHECK(s1.reliability[3] == 1 && s1.app_counts[0x83] == 1);
+    CHECK(s1.top_app_id == 0x83u && s1.top_app_count == 1);
+
+    // Unreliable DATA frame with ID_TIMESTAMP; inner app id is 0x9B.
+    uint8_t ts_body[12]{};
+    ts_body[0] = 0x1B;
+    ts_body[1] = 0xAA; // timestamp bytes 1..8 left arbitrary
+    ts_body[9] = 0x9B;
+    ts_body[10] = 0x55;
+    ts_body[11] = 0x66;
+    const size_t n2 = make_raknet_data(buf, sizeof(buf), 0x82, 0x040506, 0x00, ts_body, sizeof(ts_body));
+    CHECK(n2 == 19);
+    raknet_tap::on_datagram(raknet_tap::Direction::Recv, buf, n2);
+    raknet_tap::Stats s2 = raknet_tap::stats();
+    CHECK(s2.recv_datagrams == 1 && s2.recv_bytes == n2);
+    CHECK(s2.data_datagrams == 2 && s2.frames == 2 && s2.app_packets == 2);
+    CHECK(s2.app_counts[0x9B] == 1 && s2.app_counts[0x1B] == 0);
+
+    // ACK, NACK, offline/other control, split frame, malformed DATA.
+    const uint8_t ack[] = {0xD0, 0x05, 0x00, 0x00, 0x01, 0x00};
+    raknet_tap::on_datagram(raknet_tap::Direction::Recv, ack, sizeof(ack));
+    const uint8_t nak[] = {0xA0, 0x00, 0x00, 0x00};
+    raknet_tap::on_datagram(raknet_tap::Direction::Send, nak, sizeof(nak));
+    const uint8_t other[] = {0x05, 0x00, 0x00, 0x00};
+    raknet_tap::on_datagram(raknet_tap::Direction::Send, other, sizeof(other));
+    const uint8_t chunk[] = {0xAA, 0xBB, 0xCC};
+    const size_t nsplit = make_raknet_data(buf, sizeof(buf), 0x80, 0x000007, 0x70, chunk, sizeof(chunk));
+    CHECK(nsplit == 27);
+    raknet_tap::on_datagram(raknet_tap::Direction::Send, buf, nsplit);
+    const uint8_t bad[] = {0x80, 0x01, 0x00, 0x00, 0x60, 0x00, 0x28};
+    raknet_tap::on_datagram(raknet_tap::Direction::Send, bad, sizeof(bad));
+    raknet_tap::on_datagram(raknet_tap::Direction::Recv, nullptr, 12);
+    raknet_tap::on_datagram(raknet_tap::Direction::Send, buf, 0);
+
+    raknet_tap::Stats s3 = raknet_tap::stats();
+    CHECK(s3.send_datagrams == 5 && s3.recv_datagrams == 2);
+    CHECK(s3.ack_datagrams == 1 && s3.nak_datagrams == 1 && s3.other_datagrams == 1);
+    CHECK(s3.data_datagrams == 4 && s3.frames == 3 && s3.split_frames == 1);
+    CHECK(s3.malformed_datagrams == 1);
+    CHECK(s3.app_packets == 2 && s3.reliability[3] == 2 && s3.reliability[0] == 1);
+
+    // Recent ring keeps parsed app packets oldest-first; cap returns newest.
+    raknet_tap::Event evs[8]{};
+    CHECK(raknet_tap::recent(nullptr, 8) == 0);
+    CHECK(raknet_tap::recent(evs, 0) == 0);
+    CHECK(raknet_tap::recent(evs, 8) == 2);
+    CHECK(evs[0].app_id == 0x83 && evs[0].direction == 0 && evs[0].datagram_seq == 0x010203u);
+    CHECK(evs[0].datagram_size == 19 && evs[0].app_len == 5 && evs[0].reliability == 3 && evs[0].flags == 0x80);
+    CHECK(evs[1].app_id == 0x9B && evs[1].direction == 1 && evs[1].datagram_seq == 0x040506u);
+    CHECK(evs[1].datagram_size == 19 && evs[1].app_len == 3 && evs[1].reliability == 0 && evs[1].flags == 0x82);
+    CHECK(evs[1].seq == evs[0].seq + 1);
+    raknet_tap::Event newest{};
+    CHECK(raknet_tap::recent(&newest, 1) == 1 && newest.app_id == 0x9B);
+
+    uint32_t hist[256]{};
+    CHECK(raknet_tap::app_histogram(nullptr, 256) == 0);
+    CHECK(raknet_tap::app_histogram(hist, 4) == 4);
+    CHECK(raknet_tap::app_histogram(hist, 256) == 256);
+    CHECK(hist[0x83] == 1 && hist[0x9B] == 1 && hist[0x1B] == 0 && hist[0] == 0);
+
+    // Watchdog summary fires once after the first app packet.
+    raknet_tap::Summary sum{};
+    CHECK(raknet_tap::take_watchdog_summary(sum));
+    CHECK(sum.app_packets == 2 && sum.data_datagrams == 4 && sum.send_datagrams == 5 && sum.recv_datagrams == 2);
+    CHECK(sum.top_app_id == 0x83u && sum.top_app_count == 1);
+    CHECK(!raknet_tap::take_watchdog_summary(sum));
+
+    raknet_tap::note_overlapped_completed();
+    raknet_tap::note_overlapped_skipped();
+    raknet_tap::note_pending_overflow();
+    raknet_tap::Stats s4 = raknet_tap::stats();
+    CHECK(s4.overlapped_completed == 1 && s4.overlapped_skipped == 1 && s4.pending_overflows == 1);
+    ++g_pass;
+}
+
 volatile uintptr_t g_spoof_seen_ra = 0;
 uint64_t spoof_test_target(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     g_spoof_seen_ra = reinterpret_cast<uintptr_t>(_ReturnAddress());
@@ -1574,9 +1689,10 @@ void test_stack_spoof() {
 void test_telemetry_abi() {
     const orion::emu_api::Api* info = emu_control::api();
     CHECK(info != nullptr);
-    CHECK(info->version == orion::emu_api::VERSION && info->version >= 2);
+    CHECK(info->version == orion::emu_api::VERSION && info->version >= 3);
     CHECK(info->telemetry != nullptr && info->recent_events != nullptr);
     CHECK(info->recent_events_filter != nullptr);
+    CHECK(info->tap_recent != nullptr && info->tap_histogram != nullptr);
 
     detlog::det(detlog::DetSource::Emulator, detlog::DetKind::DebugCheck, detlog::DetVerdict::Suspicious,
                 0x1234, 11, 22, 33, 44);
@@ -1586,11 +1702,35 @@ void test_telemetry_abi() {
     CHECK(info->telemetry(&t) == 0);
     t.size = sizeof(t);
     CHECK(info->telemetry(&t) == 1);
-    CHECK(t.size == sizeof(t) && t.schema == 5);
+    CHECK(t.size == sizeof(t) && t.schema == 6);
     CHECK(t.det_total >= 1 && t.det_suspicious >= 1);
     CHECK(t.det_last_kind == static_cast<uint32_t>(detlog::DetKind::DebugCheck));
     CHECK(t.det_last_verdict == static_cast<uint32_t>(detlog::DetVerdict::Suspicious));
     CHECK(t.nt_monitored == 0 || t.nt_thunk_bad == 0);
+    const raknet_tap::Stats tap = raknet_tap::stats();
+    CHECK(t.tap_send_datagrams == tap.send_datagrams && t.tap_recv_datagrams == tap.recv_datagrams);
+    CHECK(t.tap_app_packets == tap.app_packets && t.tap_app_packets >= 2);
+    CHECK(t.tap_top_app_id == tap.top_app_id && t.tap_top_app_count == tap.top_app_count);
+    CHECK(t.tap_frames == tap.frames && t.tap_malformed_datagrams == 1);
+    CHECK(t.tap_overlapped_completed == 1 && t.tap_overlapped_skipped == 1 && t.tap_pending_overflows == 1);
+
+    // Older callers with a smaller struct still get the leading fields.
+    uint8_t small[8]{};
+    uint32_t small_size = sizeof(small);
+    std::memcpy(small, &small_size, sizeof(small_size));
+    CHECK(info->telemetry(reinterpret_cast<orion::emu_api::Telemetry*>(small)) == 1);
+    uint32_t small_schema = 0;
+    std::memcpy(&small_schema, small + 4, sizeof(small_schema));
+    CHECK(small_schema == 6);
+
+    orion::emu_api::TapEvent tevs[8]{};
+    CHECK(info->tap_recent(nullptr, 8) == 0);
+    CHECK(info->tap_recent(tevs, 0) == 0);
+    const uint32_t tn = info->tap_recent(tevs, 8);
+    CHECK(tn == 2 && tevs[0].app_id == 0x83 && tevs[1].app_id == 0x9B && tevs[1].direction == 1);
+    uint32_t hist[256]{};
+    CHECK(info->tap_histogram(nullptr, 256) == 0);
+    CHECK(info->tap_histogram(hist, 256) == 256 && hist[0x83] == 1 && hist[0x9B] == 1);
 
     orion::emu_api::TelemetryEvent evs[4]{};
     CHECK(info->recent_events(nullptr, 4) == 0);
@@ -1790,6 +1930,7 @@ void test_multi_instance() {
 } // namespace
 
 void test_p2_hardening();
+void test_raknet_hook_io();
 
 int main() {
     test_config();
@@ -1815,9 +1956,11 @@ int main() {
     test_dr_arming_repair();
     test_response_integrity();
     test_emu_integrity();
+    test_raknet_tap();
     test_stack_spoof();
     test_telemetry_abi();
     test_p2_hardening();
+    test_raknet_hook_io();
     std::printf("C++ tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
@@ -1968,5 +2111,108 @@ void test_p2_hardening() {
     uint8_t tiny_payload[16]{};
     CHECK(!resolver::resolve_payload(tiny_payload, sizeof(tiny_payload)));
     resolver::reset_all();
+    ++g_pass;
+}
+
+void test_raknet_hook_io() {
+    using WsaSendToFn = int(WINAPI*)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const sockaddr*, int, LPWSAOVERLAPPED,
+                                     LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+    using WsaRecvFromFn = int(WINAPI*)(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, const sockaddr*, LPINT,
+                                       LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+    using GqcsFn = BOOL(WINAPI*)(HANDLE, LPDWORD, PULONG_PTR, LPOVERLAPPED*, DWORD);
+
+    WSADATA wd{};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wd) == 0);
+    HMODULE ws2 = GetModuleHandleW(L"ws2_32.dll");
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    CHECK(ws2 != nullptr && k32 != nullptr);
+
+    void* real_send = reinterpret_cast<void*>(GetProcAddress(ws2, "WSASendTo"));
+    void* real_recv = reinterpret_cast<void*>(GetProcAddress(ws2, "WSARecvFrom"));
+    void* real_gqcs = reinterpret_cast<void*>(GetProcAddress(k32, "GetQueuedCompletionStatus"));
+    CHECK(real_send && real_recv && real_gqcs);
+    void* wrap_send = nullptr;
+    void* wrap_recv = nullptr;
+    void* wrap_gqcs = nullptr;
+    CHECK(probes::hook("WSASendTo", real_send, &wrap_send));
+    CHECK(probes::hook("WSARecvFrom", real_recv, &wrap_recv));
+    CHECK(probes::hook("GetQueuedCompletionStatus", real_gqcs, &wrap_gqcs));
+    CHECK(wrap_send != nullptr && wrap_send != real_send);
+    CHECK(wrap_recv != nullptr && wrap_recv != real_recv);
+    CHECK(wrap_gqcs != nullptr && wrap_gqcs != real_gqcs);
+    const auto send_fn = reinterpret_cast<WsaSendToFn>(wrap_send);
+    const auto recv_fn = reinterpret_cast<WsaRecvFromFn>(wrap_recv);
+    const auto gqcs_fn = reinterpret_cast<GqcsFn>(wrap_gqcs);
+
+    const SOCKET recv_s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    const SOCKET send_s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(recv_s != INVALID_SOCKET && send_s != INVALID_SOCKET);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(recv_s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    sockaddr_in bound{};
+    int bound_len = sizeof(bound);
+    CHECK(getsockname(recv_s, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+
+    uint8_t pkt[256]{};
+    const uint8_t body[] = {0x83, 0x01, 0x02, 0x03};
+    const size_t pkt_len = make_raknet_data(pkt, sizeof(pkt), 0x80, 0x000077, 0x60, body, sizeof(body));
+    CHECK(pkt_len == 18);
+    const raknet_tap::Stats before = raknet_tap::stats();
+
+    // Synchronous WSASendTo -> WSARecvFrom over loopback UDP.
+    WSABUF sbuf{static_cast<ULONG>(pkt_len), reinterpret_cast<char*>(pkt)};
+    DWORD sent = 0;
+    int sr = send_fn(send_s, &sbuf, 1, &sent, 0, reinterpret_cast<const sockaddr*>(&bound), sizeof(bound), nullptr,
+                     nullptr);
+    CHECK(sr == 0 && sent == pkt_len);
+    char rdata[256]{};
+    WSABUF rbuf{sizeof(rdata), rdata};
+    DWORD recvd = 0;
+    DWORD rflags = 0;
+    sockaddr_in from{};
+    int from_len = sizeof(from);
+    int rr = recv_fn(recv_s, &rbuf, 1, &recvd, &rflags, reinterpret_cast<const sockaddr*>(&from), &from_len, nullptr,
+                     nullptr);
+    CHECK(rr == 0 && recvd == pkt_len && std::memcmp(rdata, pkt, pkt_len) == 0);
+    const raknet_tap::Stats after_sync = raknet_tap::stats();
+    CHECK(after_sync.send_datagrams == before.send_datagrams + 1);
+    CHECK(after_sync.recv_datagrams == before.recv_datagrams + 1);
+    CHECK(after_sync.app_packets == before.app_packets + 2);
+    CHECK(after_sync.send_bytes == before.send_bytes + pkt_len);
+    CHECK(after_sync.recv_bytes == before.recv_bytes + pkt_len);
+    CHECK(after_sync.top_app_id == 0x83u);
+
+    // Overlapped WSARecvFrom completed through the hooked GetQueuedCompletionStatus.
+    HANDLE port = CreateIoCompletionPort(reinterpret_cast<HANDLE>(recv_s), nullptr, 0, 0);
+    CHECK(port != nullptr);
+    char obuf[256]{};
+    WSABUF obuf_desc{sizeof(obuf), obuf};
+    WSAOVERLAPPED ov{};
+    DWORD orecvd = 0;
+    rr = recv_fn(recv_s, &obuf_desc, 1, &orecvd, &rflags, reinterpret_cast<const sockaddr*>(&from), &from_len, &ov,
+                 nullptr);
+    CHECK(rr == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    sr = send_fn(send_s, &sbuf, 1, &sent, 0, reinterpret_cast<const sockaddr*>(&bound), sizeof(bound), nullptr,
+                 nullptr);
+    CHECK(sr == 0 && sent == pkt_len);
+    DWORD obytes = 0;
+    ULONG_PTR okey = 0;
+    LPOVERLAPPED poverlapped = nullptr;
+    CHECK(gqcs_fn(port, &obytes, &okey, &poverlapped, 3000) != FALSE);
+    CHECK(poverlapped == reinterpret_cast<LPOVERLAPPED>(&ov));
+    CHECK(obytes == pkt_len && std::memcmp(obuf, pkt, pkt_len) == 0);
+    const raknet_tap::Stats after_ov = raknet_tap::stats();
+    CHECK(after_ov.send_datagrams == after_sync.send_datagrams + 1);
+    CHECK(after_ov.recv_datagrams == after_sync.recv_datagrams + 1);
+    CHECK(after_ov.app_packets == after_sync.app_packets + 2);
+    CHECK(after_ov.overlapped_completed == after_sync.overlapped_completed + 1);
+
+    CloseHandle(port);
+    closesocket(recv_s);
+    closesocket(send_s);
+    WSACleanup();
     ++g_pass;
 }

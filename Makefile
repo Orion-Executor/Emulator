@@ -25,6 +25,7 @@ HEADERS = \
 	include\init.hpp \
 	include\probes.hpp \
 	include\profile.hpp \
+	include\raknet_tap.hpp \
 	include\resolver.hpp \
 	include\response.hpp \
 	include\services.hpp \
@@ -47,6 +48,7 @@ CORE_OBJS = \
 	$(OBJ_DIR)\init.obj \
 	$(OBJ_DIR)\probes.obj \
 	$(OBJ_DIR)\profile.obj \
+	$(OBJ_DIR)\raknet_tap.obj \
 	$(OBJ_DIR)\resolver.obj \
 	$(OBJ_DIR)\response.obj \
 	$(OBJ_DIR)\services.obj \

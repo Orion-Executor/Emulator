@@ -329,6 +329,15 @@ With `stealth = true`, diagnostics stay in memory:
 - Non-observed detections feed a lock-free adaptive response queue that raises watchdog cadence for 15 s; runtime telemetry exposes trigger counts, integrity checks/repairs, raw-syscall counters, module-trust counters, DR/PEB/LDR counters and recent events through the v2 `Api` table (telemetry schema 5).
 - `syscall` instructions assembled or generated at runtime, non-canonical stubs, and raw syscalls issued outside the host image remain outside user-mode interception reach.
 
+### RakNet Read-Only Tap and Telemetry v3
+
+- `WSASendTo`, `WSARecvFrom`, `sendto`, `recvfrom`, `GetQueuedCompletionStatus`, `GetOverlappedResult`, `GetOverlappedResultEx` and `WSAGetOverlappedResult` are observed through the existing IAT/GetProcAddress hook tables. Wrappers only read caller buffers and forward arguments, return values and last-error values unchanged.
+- A bounded parser decodes RakNet datagram flags, 24-bit datagram sequence, ACK/NACK/control classification, per-frame reliability headers (including split frames), and inner app packet IDs (unwrapping `ID_TIMESTAMP`). It keeps aggregate counters, a 256-entry app-id histogram, and a lock-free 128-entry ring of recent parsed app-packet events (direction, flags, reliability, datagram size/seq, frame index, app id, app length).
+- Overlapped datagram receives/sends are tracked in a fixed 256-slot pending table keyed by `OVERLAPPED*`; completions are consumed from IOCP `GetQueuedCompletionStatus`, `GetOverlappedResult*`, or `WSAGetOverlappedResult` (or a pass-through completion shim when the caller supplies a completion routine). Table pressure increments `tap_pending_overflows` / `tap_overlapped_skipped` instead of allocating.
+- A single watchdog trace fires after the first parsed app packet: `tap: tx=... rx=... bytes=.../... data=... ack=... frames=... app=... top=0x..:..`.
+- Telemetry schema 6 (ABI v3) appends `tap_*` summary fields to `Telemetry` and adds `Api::tap_recent` and `Api::tap_histogram`. `api_telemetry` copies only `min(caller_size, sizeof(Telemetry))`, so older module builds still receive the schema-5 prefix.
+- Native loopback tests drive the real wrapped `WSASendTo`/`WSARecvFrom` hooks over UDP, including an overlapped receive completed through the wrapped `GetQueuedCompletionStatus`.
+
 ### Introspection Surface
 
 Hidden modules and helper threads are hidden from:
@@ -474,7 +483,7 @@ Snapshots include the `ScriptContext`, both raw Luau flag words, combined guard 
 
 `include/emu_api.hpp` defines the control ABI handed to `Module.dll` through `orion_emu_attach`.
 
-- ABI version: `2` (appends telemetry queries after the v1 prefix; existing v1 fields keep their offsets)
+- ABI version: `3` (appends telemetry queries after the v1 prefix and RakNet tap queries after the v2 fields; existing fields keep their offsets)
 - Attach export: `orion_emu_attach`
 - The emulator owns one static `Api` instance and passes its pointer immediately after `LoadLibraryW`.
 
@@ -493,6 +502,8 @@ Snapshots include the `ScriptContext`, both raw Luau flag words, combined guard 
 | `telemetry` | Snapshot of detection stats, adaptive-response counters, integrity health, raw-syscall counters and uptime. |
 | `recent_events` | Copy up to 64 recent detection events (`TelemetryEvent`), oldest first, from a lock-free ring kept even in stealth. |
 | `recent_events_filter` | Same ring filtered by a source bitmask (`0` = any) and exact event kind (`0xFFFFFFFF` = any). |
+| `tap_recent` | Copy up to 128 recent parsed RakNet app-packet events (`TapEvent`), oldest first, from the passive tap ring. |
+| `tap_histogram` | Copy up to 256 per-app-id packet counters from the passive tap histogram. |
 
 The ABI is layout-stable and compiled independently on both sides. Keep `include/emu_api.hpp` and `module/src/core/emulator/emu_api.hpp` in sync when changing it.
 
