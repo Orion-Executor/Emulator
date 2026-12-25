@@ -622,6 +622,43 @@ emulator/
 
 ## Troubleshooting
 
+### Before you start looking for trouble!
+
+If the client exits or crashes instantly on launch **before any emulator diagnostic appears** — no `emu_status.txt`, `boot.log`, `detlog.jsonl` or debug console even with `stealth = false` and `debug_log = true` — check Windows **Control Flow Guard (CFG)** first.
+
+**What you will see:**
+
+- Event Viewer, Reliability Monitor or WER reports `RobloxPlayerBeta.exe` faulting in `ntdll.dll` with exception `0xC0000409` (event type `BEX64`) and parameter `0xA` (`FAST_FAIL_GUARD_ICALL_CHECK_FAILURE`). The fault lands in `ntdll!RtlFailFast2` (`ntdll+0x124ad0` on current builds).
+- Crash dumps appear in `%LOCALAPPDATA%\CrashDumps\RobloxPlayerBeta.exe.*.dmp`.
+- The window closes before any payload, module or console code runs.
+
+**Why it happens:**
+
+The emulator replaces the client entry point (RVA `0x9973004`, `tempest` section) with a jump into `RobloxPlayerBeta.dll` and registers it with `SetProcessValidCallTargets`. On affected Windows 11 builds (24H2/25H2, build 26100/26200), system CFG is enforced on the initial thread and the loader rejects that patched entry point, calling `RtlFailFast2(FAST_FAIL_GUARD_ICALL_CHECK_FAILURE, entry)` from `RtlpHandleInvalidUserCallTarget`. Because the failure is in the loader before the patched entry stub runs, the emulator never gets to write its diagnostics and disabling stealth does not help. Disabling CFG for `RobloxPlayerBeta.exe` alone lets the patched entry run; system-wide CFG can stay on.
+
+**Fix — disable CFG for `RobloxPlayerBeta.exe` (PowerShell, elevated):**
+
+```powershell
+Set-ProcessMitigation -Name RobloxPlayerBeta.exe -Disable Cfg
+(Get-ProcessMitigation -Name RobloxPlayerBeta.exe).Cfg
+```
+
+Expect `Enable : OFF` (and `StrictControlFlowGuard : OFF`). The rule matches by image name, so every `RobloxPlayerBeta.exe` in any WEAO version folder is covered; no other program or system setting changes.
+
+**Or through the Windows UI:**
+
+1. Open **Windows Security** → **App & browser control** → **Exploit protection** → **Program settings**.
+2. Click **Add program to customize** → **Add by program name** and enter `RobloxPlayerBeta.exe` (or **Choose exact file path** and pick the `RobloxPlayerBeta.exe` inside your WEAO version folder).
+3. Under **Control Flow Guard (CFG)**, tick **Override system settings**, switch it to **Off**, then click **Apply**.
+
+**Undo:**
+
+```powershell
+Set-ProcessMitigation -Name RobloxPlayerBeta.exe -Enable Cfg
+```
+
+Do not disable system-wide CFG, Defender or other mitigations as a workaround; only the per-app rule for the client executable is needed. The name-based rule persists across WEAO folder updates; the exact-path UI method must be pointed at the new executable if the version folder changes.
+
 | Symptom | Check |
 | --- | --- |
 | `build.ps1` fails to find Visual Studio | Install Visual Studio with **Desktop development with C++** and ensure `vswhere.exe` is available under `%ProgramFiles(x86)%\Microsoft Visual Studio\Installer`. |
