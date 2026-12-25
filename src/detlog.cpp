@@ -1273,7 +1273,7 @@ int console_request(int open) {
             ReleaseSRWLockExclusive(&g_console_lock);
             return -2;
         }
-        SetConsoleTitleW(L"Runtime Monitor");
+        SetConsoleTitleW(L"Aurion // Runtime Monitor");
         win = GetConsoleWindow();
     }
 

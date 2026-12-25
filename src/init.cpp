@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <wchar.h>
 
 namespace init {
 
@@ -212,7 +213,7 @@ DWORD WINAPI lod(LPVOID) {
         detlog::trace_fmt("lod: module=%p", mod);
         module_trust::watch(mod, p.c_str());
         if (!emu_control::attach(mod)) {
-            detlog::trace_fmt("lod: module=%p has no %s export", mod, orion::emu_api::ATTACH_EXPORT);
+            detlog::trace_fmt("lod: module=%p has no %s export", mod, aurion::emu_api::ATTACH_EXPORT);
         }
         if (config::stealth()) {
             hide_module(mod);
@@ -398,6 +399,45 @@ void spawn_svc_report() {
     if (!detlog::enabled()) return;
     DWORD tid = 0;
     HANDLE t = CreateThread(nullptr, 0, svc_report, nullptr, 0, &tid);
+    if (t) {
+        state::add_hidden_tid(tid);
+        CloseHandle(t);
+    }
+}
+
+// Main-window branding: keep this process's Roblox window titled "Aurion".
+// The client re-asserts its own title ("Roblox") on transitions, so poll and
+// re-apply instead of renaming once. Only own-pid WINDOWSCLIENT windows are
+// touched; other instances keep the stealth blanking in probes.cpp.
+constexpr wchar_t kMainWindowTitle[] = L"Aurion";
+
+BOOL CALLBACK find_own_main_window(HWND hwnd, LPARAM lp) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    wchar_t cls[64]{};
+    if (GetClassNameW(hwnd, cls, 64) == 0 || _wcsicmp(cls, L"WINDOWSCLIENT") != 0) return TRUE;
+    *reinterpret_cast<HWND*>(lp) = hwnd;
+    return FALSE;
+}
+
+DWORD WINAPI retitle_main_window(LPVOID) {
+    for (;;) {
+        HWND hwnd = nullptr;
+        EnumWindows(find_own_main_window, reinterpret_cast<LPARAM>(&hwnd));
+        if (hwnd) {
+            wchar_t title[64]{};
+            GetWindowTextW(hwnd, title, 64);
+            if (_wcsicmp(title, kMainWindowTitle) != 0)
+                SetWindowTextW(hwnd, kMainWindowTitle);
+        }
+        Sleep(1000);
+    }
+}
+
+void spawn_retitle_main_window() {
+    DWORD tid = 0;
+    HANDLE t = CreateThread(nullptr, 0, retitle_main_window, nullptr, 0, &tid);
     if (t) {
         state::add_hidden_tid(tid);
         CloseHandle(t);
@@ -648,6 +688,7 @@ bool prep() {
     // into the hidden module would only add an inspectable process surface.
     if (!config::stealth()) SetUnhandledExceptionFilter(crash_filter);
     spawn_svc_report();
+    spawn_retitle_main_window();
     detlog::start_debug_console();
     violation::spawn();
     probes::start_dr_arming();
