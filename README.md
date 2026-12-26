@@ -712,4 +712,4 @@ Do not disable system-wide CFG, Defender or other mitigations as a workaround; o
 - **Nil (`nildadev`)** and **angek (`angek0870`)** — original emulator development and credits.
 - **TrulyyGold (`@trulyy.gold`)** — violation reader logic and `c1f9` offsets adapted for the emulator's violation monitor.
 - **credosde_v (Credoxy)** — offsets, `hyperion.hpp` and `payload.7z` sourced via [Credoxy](https://offsets.credosdev.lol).
-- Third-party components retain their respective licenses and notices under `tools/` and vendored sources.
+- Third-party components retain their respective licenses and notices under `tools/` and vendored sources. 
