@@ -47,12 +47,14 @@ void emu_probe_trampoline();
 
 uint64_t read_u64(uint64_t at) {
     uint64_t v = 0;
+    if (!at || IsBadReadPtr(reinterpret_cast<const void*>(at), 8)) return 0;
     std::memcpy(&v, reinterpret_cast<const void*>(at), 8);
     return v;
 }
 
 uint32_t read_u32(uint64_t at) {
     uint32_t v = 0;
+    if (!at || IsBadReadPtr(reinterpret_cast<const void*>(at), 4)) return 0;
     std::memcpy(&v, reinterpret_cast<const void*>(at), 4);
     return v;
 }
@@ -74,9 +76,11 @@ __declspec(noinline) size_t WINAPI cb_b() {
 
 bool handle_challenge(CONTEXT* cx) {
     if (!cx || cx->R9 == 0) return false;
+    if (IsBadReadPtr(reinterpret_cast<const void*>(cx->Rsp), 0x38)) return false;
     uint32_t cap = read_u32(cx->Rsp + 0x28);
     uint64_t len_slot = read_u64(cx->Rsp + 0x30);
-    if (len_slot == 0 || cap < CHALLENGE_CAP) return false;
+    if (len_slot == 0 || cap < CHALLENGE_CAP || IsBadWritePtr(reinterpret_cast<void*>(len_slot), 4) ||
+        IsBadWritePtr(reinterpret_cast<void*>(cx->R9), CHALLENGE_CAP)) return false;
 
     uint64_t rnd = 0;
     if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&rnd), 8, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
@@ -107,7 +111,7 @@ bool handle_challenge(CONTEXT* cx) {
 }
 
 void handle_timing(CONTEXT* cx) {
-    if (!cx || cx->Rcx == 0) return;
+    if (!cx || cx->Rcx == 0 || IsBadWritePtr(reinterpret_cast<void*>(cx->Rcx), 64)) return;
     FILETIME ft{};
     GetSystemTimeAsFileTime(&ft);
     LARGE_INTEGER now{};
@@ -141,15 +145,16 @@ bool handle_callbacks(CONTEXT* cx) {
 }
 
 bool handle_banner(CONTEXT* cx) {
-    if (!cx || cx->Rcx == 0) return false;
+    if (!cx || cx->Rcx == 0 || IsBadWritePtr(reinterpret_cast<void*>(cx->Rcx + 0x20), BANNER_LEN)) return false;
     std::memcpy(reinterpret_cast<void*>(cx->Rcx + 0x20), BANNER, BANNER_LEN);
     return true;
 }
 
 bool handle_records(CONTEXT* cx) {
-    if (!cx || cx->Rdx == 0 || cx->R8 != 0x120) return false;
+    if (!cx || cx->Rdx == 0 || cx->R8 != 0x120 || IsBadReadPtr(reinterpret_cast<const void*>(cx->Rsp), 0x38))
+        return false;
     uint64_t len_slot = read_u64(cx->Rsp + 0x30);
-    if (len_slot == 0) return false;
+    if (len_slot == 0 || IsBadWritePtr(reinterpret_cast<void*>(len_slot), 4)) return false;
     write_u32(len_slot, 0);
     return true;
 }
@@ -246,7 +251,7 @@ LONG CALLBACK veh_filter(EXCEPTION_POINTERS* pointers) {
     uint64_t ret = read_u64(cx->Rsp);
     uint64_t base = reinterpret_cast<uintptr_t>(state::base());
     uint64_t lo = base + layout.text_rva;
-    uint64_t hi = base + layout.text_map;
+    uint64_t hi = base + layout.text_rva + layout.text_vsize;
     if (ret < lo || ret + sizeof(FAULT_PROLOG) > hi) {
         return EXCEPTION_CONTINUE_SEARCH;
     }

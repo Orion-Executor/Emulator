@@ -109,7 +109,9 @@ void collect_module_paths(std::vector<std::wstring>& out, bool& has_dir_mods) {
     const wchar_t* d = state::dir(dlen);
     has_dir_mods = false;
 
-    if (d && dlen > 0) {
+    const bool auto_dir_allowed = config::module_require_signed() || config::module_pins()[0] != L'\0' ||
+                                  config::module_signers()[0] != L'\0';
+    if (d && dlen > 0 && auto_dir_allowed) {
         auto mod_dir = util::path(d, dlen, L"modules", 7);
         if (!mod_dir.empty()) {
             size_t mdlen = wcslen(mod_dir.data());
@@ -194,19 +196,17 @@ DWORD WINAPI lod(LPVOID) {
         detlog::write_status("OK", 0, "module slot cap reached");
         return 0;
     }
+    Sleep(5000);
+
+    size_t loaded_cnt = 0;
     for (const auto& p : existing) {
+        // Re-verify immediately before mapping so a swap during the delay cannot bypass the policy.
         if (!module_trust::allowed(p.c_str())) {
             detlog::fatal_fmt("LODR FAIL pin rejected %ls", p.c_str());
             detlog::set_module_status("rejected", ERROR_ACCESS_DENIED);
             detlog::write_status("FAILED", ERROR_ACCESS_DENIED, "module pin rejected");
             return 0;
         }
-    }
-
-    Sleep(5000);
-
-    size_t loaded_cnt = 0;
-    for (const auto& p : existing) {
         HMODULE mod = LoadLibraryW(p.c_str());
         if (!mod) {
             last_err = GetLastError();

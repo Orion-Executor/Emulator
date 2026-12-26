@@ -1,5 +1,6 @@
 #include "hooks.hpp"
 #include "config.hpp"
+#include "detlog.hpp"
 #include "image.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
@@ -103,11 +104,14 @@ bool hook_apply(HookSlot& slot, uint8_t* at, const uint8_t sig[16], const void* 
     return false;
 }
 
-void hook_drop(HookSlot& slot) {
-    if (!slot.at) return;
-    probes::unregister_emu_patch(slot.at);
-    cas128(slot.at, slot.new_bytes, slot.old_bytes);
-    slot.at = nullptr;
+bool hook_drop(HookSlot& slot) {
+    if (!slot.at) return true;
+    const bool restored = cas128(slot.at, slot.new_bytes, slot.old_bytes);
+    if (restored) {
+        probes::unregister_emu_patch(slot.at);
+        slot.at = nullptr;
+    }
+    return restored;
 }
 
 bool tramp_make(uint8_t* at, size_t prologue, std::atomic<void*>& out) {
@@ -244,7 +248,10 @@ bool hook_in(uint8_t* base) {
 }
 
 void hook_out() {
-    hook_drop(g_slot);
+    if (!hook_drop(g_slot)) {
+        detlog::trace_fmt("hook_out: CAS restore failed; leaving trampoline mapped");
+        return;
+    }
     tramp_free(g_id_tramp);
     g_id_orig.store(nullptr, std::memory_order_release);
     state::set_id_tramp(0, 0);

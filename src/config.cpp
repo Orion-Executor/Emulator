@@ -163,7 +163,9 @@ bool reg_str(const wchar_t* value, wchar_t* out, size_t cap, size_t& out_len) {
     RegCloseKey(key);
     if (ok != ERROR_SUCCESS || bytes < sizeof(wchar_t)) return false;
     out_len = bytes / sizeof(wchar_t);
+    if (out_len > cap) out_len = cap;
     if (out_len > 0 && out[out_len - 1] == L'\0') --out_len;
+    if (out_len >= cap) out_len = cap - 1;
     out[out_len] = L'\0';
     return out_len > 0;
 }
